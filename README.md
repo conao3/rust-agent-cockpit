@@ -60,7 +60,7 @@ Backend (Rust + Tauri)
 | Desktop framework | Tauri 2                             |
 | Frontend          | React 19, TypeScript, Vite          |
 | Backend           | Rust (stable)                       |
-| Package manager   | pnpm 10, Node 24                    |
+| Package manager   | pnpm 12, Node 26                    |
 | Formatter         | treefmt (nixfmt, rustfmt, prettier) |
 | Platforms         | x86_64-linux, aarch64-darwin        |
 
@@ -142,7 +142,7 @@ Using Nix (recommended):
 nix develop
 ```
 
-Or manually: Rust (stable), Node 24, pnpm 10.
+Or manually: Rust (stable), Node 26, pnpm 12.
 
 ### Commands
 
@@ -205,7 +205,7 @@ Follow the Linear-generated branch name shown on each Issue (e.g. `conao3/con-21
 ### Code style
 
 - No comments in code
-- No `scripts` in `package.json` — use `Makefile` targets only
+- Use `Makefile` targets to install, run, build, test, lint, and format; the `scripts` in `package.json` hold the frontend, Tauri CLI, and contract check commands
 - TypeScript: use `as const` to narrow types
 - Rust: standard `rustfmt` formatting
 - File endings: newline at end of file, no trailing whitespace
