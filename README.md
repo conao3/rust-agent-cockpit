@@ -150,7 +150,9 @@ Or manually: Rust (stable), Node 26, pnpm 12.
 make install    # install frontend dependencies
 make dev        # launch Tauri app in development mode
 make dev-web    # launch frontend only (browser)
-make build      # production build
+make build      # build the Rust backend (debug)
+make test       # run the Rust tests
+make lint       # run knip
 make fmt        # format all code (nix fmt)
 make clean      # remove build artifacts
 ```
