@@ -660,11 +660,7 @@ fn default_shell() -> String {
 }
 
 fn worktree_slug(branch: &str) -> String {
-    branch
-        .trim()
-        .replace('/', "-")
-        .replace('\\', "-")
-        .replace(' ', "-")
+    branch.trim().replace(['/', '\\', ' '], "-")
 }
 
 fn validate_worktree_branch(branch: &str) -> Result<String, String> {
@@ -2946,10 +2942,10 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             if cfg!(debug_assertions) {
-                setup_developer_menu(&app.handle())?;
+                setup_developer_menu(app.handle())?;
             }
             let manager = app.state::<MonitoringManager>();
-            manager.start_runner_if_needed(&app.handle())?;
+            manager.start_runner_if_needed(app.handle())?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
