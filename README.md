@@ -55,14 +55,14 @@ Backend (Rust + Tauri)
 
 ## Tech Stack
 
-| Layer             | Technology                          |
-| ----------------- | ----------------------------------- |
-| Desktop framework | Tauri 2                             |
-| Frontend          | React 19, TypeScript, Vite          |
-| Backend           | Rust (stable)                       |
-| Package manager   | pnpm 12, Node 26                    |
-| Formatter         | treefmt (nixfmt, rustfmt, prettier) |
-| Platforms         | x86_64-linux, aarch64-darwin        |
+| Layer             | Technology                           |
+| ----------------- | ------------------------------------ |
+| Desktop framework | Tauri 2                              |
+| Frontend          | React 19, TypeScript, Vite           |
+| Backend           | Rust 1.100.1 (`rust-toolchain.toml`) |
+| Package manager   | pnpm 12, Node 26                     |
+| Formatter         | treefmt (nixfmt, rustfmt, prettier)  |
+| Platforms         | x86_64-linux, aarch64-darwin         |
 
 ## Agent Messaging
 
@@ -142,7 +142,7 @@ Using Nix (recommended):
 nix develop
 ```
 
-Or manually: Rust (stable), Node 26, pnpm 12.
+Or manually: Rust 1.100.1 (pinned in `rust-toolchain.toml`; rustup installs it), Node 26, pnpm 12.
 
 ### Commands
 

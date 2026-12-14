@@ -28,7 +28,7 @@
           overlay =
             final: prev:
             let
-              rustToolchain = prev.rust-bin.stable.latest.default;
+              rustToolchain = prev.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
             in
             {
               inherit rustToolchain;
