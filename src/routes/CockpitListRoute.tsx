@@ -127,7 +127,7 @@ export function CockpitListRoute() {
                 className="w-full bg-transparent text-sm text-slate-100 outline-none placeholder:text-slate-500"
               />
             </SearchField>
-            <span className="text-xs text-slate-500">
+            <span role="status" className="text-xs text-slate-500">
               {filtered.length} / {rows.length}
             </span>
           </div>
@@ -211,7 +211,9 @@ export function CockpitListRoute() {
           </div>
           {!loading && filtered.length === 0 ? (
             <div className="m-0 px-4 py-5 text-sm text-slate-400">
-              No cockpit entries found.
+              {rows.length > 0
+                ? "No cockpits match this search."
+                : "No cockpit entries found."}
             </div>
           ) : null}
           {loading ? (

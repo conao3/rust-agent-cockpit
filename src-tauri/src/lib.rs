@@ -1,7 +1,7 @@
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
 #[cfg(not(test))]
-use std::fs::{OpenOptions, create_dir_all};
+use std::fs::{create_dir_all, OpenOptions};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
@@ -11,10 +11,10 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
     },
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 #[cfg(desktop)]
@@ -92,7 +92,7 @@ struct PtySession {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn Child + Send + Sync>,
-    reader: Option<JoinHandle<()>>,
+    closed: Arc<AtomicBool>,
     task_id: Option<String>,
     member: Option<String>,
 }
@@ -646,13 +646,16 @@ struct LinearMessageIngestResponse {
     event_key: String,
 }
 
-fn make_pty_size(cols: u16, rows: u16) -> PtySize {
-    PtySize {
+fn make_pty_size(cols: u16, rows: u16) -> Result<PtySize, String> {
+    if cols == 0 || rows == 0 {
+        return Err("terminal dimensions must be greater than zero".to_string());
+    }
+    Ok(PtySize {
         rows,
         cols,
         pixel_width: 0,
         pixel_height: 0,
-    }
+    })
 }
 
 fn default_shell() -> String {
@@ -911,9 +914,8 @@ fn parse_git_worktree_list_porcelain(stdout: &str) -> Result<Vec<GitWorktreeReco
     let mut current_worktree: Option<String> = None;
     let mut current_branch: Option<String> = None;
 
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    for field in stdout.split('\0') {
+        if field.is_empty() {
             if let Some(worktree_dir) = current_worktree.take() {
                 records.push(GitWorktreeRecord {
                     worktree_dir,
@@ -923,12 +925,12 @@ fn parse_git_worktree_list_porcelain(stdout: &str) -> Result<Vec<GitWorktreeReco
             current_branch = None;
             continue;
         }
-        if let Some(path) = trimmed.strip_prefix("worktree ") {
-            current_worktree = Some(path.trim().to_string());
+        if let Some(path) = field.strip_prefix("worktree ") {
+            current_worktree = Some(path.to_string());
             continue;
         }
-        if let Some(branch_ref) = trimmed.strip_prefix("branch refs/heads/") {
-            current_branch = Some(branch_ref.trim().to_string());
+        if let Some(branch_ref) = field.strip_prefix("branch refs/heads/") {
+            current_branch = Some(branch_ref.to_string());
         }
     }
 
@@ -950,7 +952,7 @@ fn list_worktrees(
     basedir: &Path,
     opened_sessions: &HashSet<String>,
 ) -> Result<Vec<WorktreeListItem>, String> {
-    let output = git_command_in_dir(repo_root, &["worktree", "list", "--porcelain"])?;
+    let output = git_command_in_dir(repo_root, &["worktree", "list", "--porcelain", "-z"])?;
     if !output.status.success() {
         return Err(format!(
             "git worktree list failed: {}",
@@ -962,7 +964,7 @@ fn list_worktrees(
     let mut items = Vec::new();
     let basedir = fs::canonicalize(basedir).unwrap_or_else(|_| basedir.to_path_buf());
     for record in parse_git_worktree_list_porcelain(&stdout)? {
-        let worktree_dir = PathBuf::from(record.worktree_dir.trim());
+        let worktree_dir = PathBuf::from(record.worktree_dir);
         if !worktree_dir.starts_with(&basedir) {
             continue;
         }
@@ -1892,22 +1894,6 @@ fn monitoring_ignore_logs_dir() -> bool {
 }
 
 impl PtyManager {
-    fn register_linear_route(
-        &self,
-        pty_id: &str,
-        issue_id: &str,
-        member: &str,
-    ) -> Result<(), String> {
-        validate_monitoring_identity(issue_id, member)?;
-        let route_key = linear_route_key(issue_id, member);
-        let mut routes = self
-            .routes
-            .lock()
-            .map_err(|_| "failed to lock pty routes".to_string())?;
-        routes.insert(route_key, pty_id.to_string());
-        Ok(())
-    }
-
     fn remove_linear_route(
         &self,
         issue_id: &str,
@@ -2505,33 +2491,86 @@ fn cockpit_delete(req: CockpitDeleteRequest) -> Result<CockpitDeleteResponse, St
     Ok(CockpitDeleteResponse { id, removed })
 }
 
+impl PtySession {
+    fn stop(&mut self) -> Result<(), String> {
+        if self
+            .child
+            .try_wait()
+            .map_err(|e| format!("check child status failed: {e}"))?
+            .is_none()
+        {
+            self.child
+                .kill()
+                .map_err(|e| format!("stop child failed: {e}"))?;
+            self.child
+                .wait()
+                .map_err(|e| format!("reap child failed: {e}"))?;
+        }
+        self.closed.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
 #[tauri::command]
 fn pty_create(
     app: AppHandle,
     manager: State<'_, PtyManager>,
     req: PtyCreateRequest,
 ) -> Result<PtyCreateResponse, String> {
-    if let (Some(cwd), Some(task_id), Some(member)) = (
-        req.cwd.as_deref(),
-        req.task_id.as_deref(),
-        req.member.as_deref(),
-    ) {
-        let worktree_dir = Path::new(cwd);
-        let worktree_dir = if worktree_dir.is_absolute() {
-            worktree_dir.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map_err(|e| format!("resolve current_dir failed: {e}"))?
-                .join(worktree_dir)
-        };
-        let cockpit_root =
-            std::env::current_dir().map_err(|e| format!("resolve current_dir failed: {e}"))?;
-        ensure_claude_worktree_hooks(&worktree_dir, task_id, member, &cockpit_root)?;
-    }
+    let size = make_pty_size(req.cols, req.rows)?;
+    let route = if let (Some(task_id), Some(member)) = (&req.task_id, &req.member) {
+        validate_monitoring_identity(task_id, member)?;
+        if let Some(cwd) = &req.cwd {
+            let cockpit_root =
+                std::env::current_dir().map_err(|e| format!("resolve current_dir failed: {e}"))?;
+            ensure_claude_worktree_hooks(&cockpit_root.join(cwd), task_id, member, &cockpit_root)?;
+        }
+        Some(linear_route_key(task_id, member))
+    } else {
+        None
+    };
+    let mut sessions = manager
+        .sessions
+        .lock()
+        .map_err(|_| "failed to lock sessions".to_string())?;
+    let mut routes = if route.is_some() {
+        Some(
+            manager
+                .routes
+                .lock()
+                .map_err(|_| "failed to lock pty routes".to_string())?,
+        )
+    } else {
+        None
+    };
 
+    let id = manager.next_id.fetch_add(1, Ordering::Relaxed).to_string();
+    let event_id = id.clone();
+    let session = spawn_pty_session(req, size, move |data| {
+        app.emit(
+            "pty-output",
+            PtyOutputEvent {
+                id: event_id.clone(),
+                data,
+            },
+        )
+        .is_ok()
+    })?;
+    sessions.insert(id.clone(), session);
+    if let (Some(routes), Some(route)) = (&mut routes, route) {
+        routes.insert(route, id.clone());
+    }
+    Ok(PtyCreateResponse { id })
+}
+
+fn spawn_pty_session(
+    req: PtyCreateRequest,
+    size: PtySize,
+    emit: impl Fn(String) -> bool + Send + 'static,
+) -> Result<PtySession, String> {
     let pty_system = native_pty_system();
     let pair = pty_system
-        .openpty(make_pty_size(req.cols, req.rows))
+        .openpty(size)
         .map_err(|e| format!("openpty failed: {e}"))?;
 
     let command = req.command.unwrap_or_else(default_shell);
@@ -2545,14 +2584,6 @@ fn pty_create(
         command_builder.cwd(cwd);
     }
 
-    let child = pair
-        .slave
-        .spawn_command(command_builder)
-        .map_err(|e| format!("spawn failed: {e}"))?;
-    drop(pair.slave);
-
-    let id = manager.next_id.fetch_add(1, Ordering::Relaxed).to_string();
-    let event_id = id.clone();
     let mut reader = pair
         .master
         .try_clone_reader()
@@ -2561,48 +2592,46 @@ fn pty_create(
         .master
         .take_writer()
         .map_err(|e| format!("writer failed: {e}"))?;
-    let app_handle = app.clone();
+    let child = pair
+        .slave
+        .spawn_command(command_builder)
+        .map_err(|e| format!("spawn failed: {e}"))?;
+    drop(pair.slave);
 
-    let reader_handle = std::thread::spawn(move || {
-        let mut buffer = vec![0_u8; 8192];
-        loop {
-            match reader.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let data = String::from_utf8_lossy(&buffer[..n]).to_string();
-                    let payload = PtyOutputEvent {
-                        id: event_id.clone(),
-                        data,
-                    };
-                    if app_handle.emit("pty-output", payload).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    });
-
-    let session = PtySession {
+    let mut session = PtySession {
         master: pair.master,
         writer,
         child,
-        reader: Some(reader_handle),
-        task_id: req.task_id.clone(),
-        member: req.member.clone(),
+        closed: Arc::new(AtomicBool::new(false)),
+        task_id: req.task_id,
+        member: req.member,
     };
-
-    let mut sessions = manager
-        .sessions
-        .lock()
-        .map_err(|_| "failed to lock sessions".to_string())?;
-    sessions.insert(id.clone(), session);
-    drop(sessions);
-    if let (Some(task_id), Some(member)) = (req.task_id.as_deref(), req.member.as_deref()) {
-        manager.register_linear_route(&id, task_id, member)?;
+    let closed = Arc::clone(&session.closed);
+    if let Err(error) = thread::Builder::new()
+        .name("pty-output".into())
+        .spawn(move || {
+            let mut buffer = [0; 8192];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(n) if !closed.load(Ordering::Relaxed) => {
+                        if !emit(String::from_utf8_lossy(&buffer[..n]).into_owned()) {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    _ => break,
+                }
+            }
+        })
+    {
+        return Err(match session.stop() {
+            Err(cleanup) => format!("start output reader failed: {error}; {cleanup}"),
+            Ok(()) => format!("start output reader failed: {error}"),
+        });
     }
 
-    Ok(PtyCreateResponse { id })
+    Ok(session)
 }
 
 #[tauri::command]
@@ -2638,28 +2667,27 @@ fn pty_resize(manager: State<'_, PtyManager>, req: PtyResizeRequest) -> Result<(
 
     session
         .master
-        .resize(make_pty_size(req.cols, req.rows))
+        .resize(make_pty_size(req.cols, req.rows)?)
         .map_err(|e| format!("resize failed: {e}"))?;
     Ok(())
 }
 
 #[tauri::command]
 fn pty_close(manager: State<'_, PtyManager>, req: PtyCloseRequest) -> Result<(), String> {
-    let mut session = {
+    let session = {
         let mut sessions = manager
             .sessions
             .lock()
             .map_err(|_| "failed to lock sessions".to_string())?;
-        sessions
-            .remove(&req.id)
-            .ok_or_else(|| format!("pty not found: {}", req.id))?
+        if let Some(session) = sessions.get_mut(&req.id) {
+            session.stop()?;
+        }
+        sessions.remove(&req.id)
     };
 
-    let _ = session.child.kill();
-    let _ = session.child.wait();
-    if let Some(handle) = session.reader.take() {
-        let _ = handle.join();
-    }
+    let Some(session) = session else {
+        return Ok(());
+    };
     if let (Some(task_id), Some(member)) = (session.task_id.as_deref(), session.member.as_deref()) {
         manager.remove_linear_route(task_id, member, &req.id)?;
     }
@@ -2982,6 +3010,48 @@ pub fn run() {
 mod tests {
     use super::*;
     use std::{fs, fs::File, io::Write, process::Command};
+
+    #[test]
+    fn pty_rejects_empty_dimensions() {
+        assert!(make_pty_size(80, 0).is_err());
+        assert!(make_pty_size(0, 24).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_session_delivers_output_and_reaps_the_child() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let size = make_pty_size(80, 24).unwrap();
+        let request = PtyCreateRequest {
+            cols: 80,
+            rows: 24,
+            command: Some("sh".into()),
+            args: Some(vec![
+                "-c".into(),
+                "printf 'cockpit fixture\n'; read line".into(),
+            ]),
+            cwd: None,
+            task_id: None,
+            member: None,
+        };
+        let mut session =
+            spawn_pty_session(request, size, move |chunk| send.send(chunk).is_ok()).unwrap();
+
+        let mut output = String::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !output.contains("cockpit fixture") {
+            match receive
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            {
+                Ok(chunk) => output.push_str(&chunk),
+                Err(_) => break,
+            }
+        }
+        session.stop().unwrap();
+        assert!(output.contains("cockpit fixture"), "{output:?}");
+        assert!(session.child.try_wait().unwrap().is_some());
+        assert!(session.stop().is_ok());
+    }
 
     fn request(
         task_id: &str,
@@ -3516,13 +3586,11 @@ mod tests {
                 event.hook_event.as_ref().map(|value| value.kind),
                 Some(expected_hook)
             );
-            assert!(
-                event
-                    .hook_event
-                    .as_ref()
-                    .and_then(|value| value.raw_hook_event.as_deref())
-                    .is_some()
-            );
+            assert!(event
+                .hook_event
+                .as_ref()
+                .and_then(|value| value.raw_hook_event.as_deref())
+                .is_some());
         }
     }
 
@@ -3610,19 +3678,21 @@ mod tests {
 
     #[test]
     fn parse_git_worktree_list_porcelain_parses_branch_records() {
-        let input = "\
-worktree /tmp/repo
-HEAD 123456
-branch refs/heads/main
-
-worktree /tmp/repo/.wt/con-71
-HEAD abcdef
-branch refs/heads/feature/con-71
-";
+        let input = concat!(
+            "worktree /tmp/repo\0HEAD 123456\0branch refs/heads/main\0\0",
+            "worktree /tmp/repo/.wt/name with spaces\ncontinued \0HEAD abcdef\0",
+            "branch refs/heads/feature/con-71\0\0",
+            "worktree /tmp/detached\0HEAD abcdef\0detached\0\0",
+        );
         let records = parse_git_worktree_list_porcelain(input).unwrap();
-        assert_eq!(records.len(), 2);
+        assert_eq!(records.len(), 3);
         assert_eq!(records[0].branch.as_deref(), Some("main"));
+        assert_eq!(
+            records[1].worktree_dir,
+            "/tmp/repo/.wt/name with spaces\ncontinued "
+        );
         assert_eq!(records[1].branch.as_deref(), Some("feature/con-71"));
+        assert_eq!(records[2].branch, None);
     }
 
     #[test]
@@ -3634,7 +3704,7 @@ branch refs/heads/feature/con-71
     #[test]
     fn list_worktrees_returns_basedir_entries_with_open_state() {
         let repo_root = init_temp_repo("con71-worktree-list");
-        let basedir = repo_root.join(".wt");
+        let basedir = repo_root.join("linked worktrees");
         fs::create_dir_all(&basedir).unwrap();
 
         let (a_dir, _) = ensure_worktree_created(
@@ -3658,16 +3728,12 @@ branch refs/heads/feature/con-71
         opened.insert(a_dir.to_string_lossy().to_string());
         let entries = list_worktrees(&repo_root, &basedir, &opened).unwrap();
         assert_eq!(entries.len(), 2);
-        assert!(
-            entries
-                .iter()
-                .any(|entry| entry.branch == "feature/con-71-a" && entry.opened)
-        );
-        assert!(
-            entries
-                .iter()
-                .any(|entry| entry.branch == "feature/con-71-b" && !entry.opened)
-        );
+        assert!(entries
+            .iter()
+            .any(|entry| entry.branch == "feature/con-71-a" && entry.opened));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.branch == "feature/con-71-b" && !entry.opened));
     }
 
     #[test]

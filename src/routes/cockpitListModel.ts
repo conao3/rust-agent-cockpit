@@ -25,13 +25,13 @@ export function filterCockpits(
   rows: CockpitDocument[],
   query: string,
 ): CockpitDocument[] {
-  const needle = query.trim().toLowerCase();
-  if (!needle) {
-    return rows;
-  }
-  return rows.filter((row) =>
-    [row.id, row.title, row.cwd, row.taskId ?? "", row.member ?? ""].some(
-      (value) => value.toLowerCase().includes(needle),
-    ),
-  );
+  const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (terms.length === 0) return rows;
+
+  return rows.filter((row) => {
+    const fields = [row.id, row.title, row.cwd, row.taskId, row.member].map(
+      (value) => (value ?? "").toLowerCase(),
+    );
+    return terms.every((term) => fields.some((field) => field.includes(term)));
+  });
 }

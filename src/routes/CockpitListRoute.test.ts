@@ -34,5 +34,10 @@ describe("CockpitListRoute helpers", () => {
     expect(filterCockpits(rows, "membera")).toEqual([rows[0]]);
     expect(filterCockpits(rows, "beta")).toEqual([rows[1]]);
     expect(filterCockpits(rows, "con-101")).toEqual([rows[0]]);
+    expect(filterCockpits(rows, "  MEMBERA   alpha CON-101 ")).toEqual([
+      rows[0],
+    ]);
+    expect(filterCockpits(rows, "alpha beta")).toEqual([]);
+    expect(filterCockpits(rows, "   ")).toBe(rows);
   });
 });

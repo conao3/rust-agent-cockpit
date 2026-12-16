@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Handle, Position, type NodeProps, useReactFlow } from "reactflow";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "xterm";
@@ -54,7 +54,7 @@ function EmbeddedTerminal({
   member?: string;
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
-  const ptyIdRef = useRef<string | null>(null);
+  const [status, setStatus] = useState("Opening terminal…");
   const { createPty, writePty, resizePty, closePty } = usePtyMutations();
 
   useEffect(() => {
@@ -80,25 +80,31 @@ function EmbeddedTerminal({
     fitAddon.fit();
     terminal.focus();
 
+    let disposed = false;
+    let ptyId: string | null = null;
     let detachEvent: UnlistenFn | undefined;
+    const pendingOutput: { id: string; data: string }[] = [];
+    setStatus("Opening terminal…");
     const detachInput = terminal.onData((input) => {
-      const id = ptyIdRef.current;
+      const id = ptyId;
       if (!id) {
         return;
       }
       writePty({ id, data: input }).catch((error) => {
-        terminal.writeln(`\r\n[pty_write error] ${String(error)}`);
+        if (!disposed)
+          terminal.writeln(`\r\n[pty_write error] ${String(error)}`);
       });
     });
 
     const sendResize = () => {
-      const id = ptyIdRef.current;
+      const id = ptyId;
       if (!id) {
         return;
       }
       resizePty({ id, cols: terminal.cols, rows: terminal.rows }).catch(
         (error) => {
-          terminal.writeln(`\r\n[pty_resize error] ${String(error)}`);
+          if (!disposed)
+            terminal.writeln(`\r\n[pty_resize error] ${String(error)}`);
         },
       );
     };
@@ -109,8 +115,35 @@ function EmbeddedTerminal({
     });
     observer.observe(host);
 
+    const close = (id: string) => {
+      void closePty({ id }).catch((error) => {
+        console.error("Could not close terminal", error);
+      });
+    };
+
     const bootstrap = async () => {
       try {
+        const unlisten = await listen<PtyOutputPayload>(
+          "pty-output",
+          ({ payload }) => {
+            if (disposed || !payload || typeof payload === "string") return;
+            const id = normalizePtyId(payload.ptyId ?? payload.id);
+            const data = payload.data ?? payload.output;
+            if (id === null || !data) return;
+            if (ptyId === null) {
+              pendingOutput.push({ id, data: data.slice(-8192) });
+              if (pendingOutput.length > 64) pendingOutput.shift();
+            } else if (id === ptyId) {
+              terminal.write(data);
+            }
+          },
+        );
+        if (disposed) {
+          unlisten();
+          return;
+        }
+        detachEvent = unlisten;
+
         const { id } = await createPty({
           cols: terminal.cols,
           rows: terminal.rows,
@@ -118,46 +151,48 @@ function EmbeddedTerminal({
           task_id: taskId,
           member,
         });
-        ptyIdRef.current = id;
-        detachEvent = await listen<PtyOutputPayload>("pty-output", (event) => {
-          const payload = event.payload;
-          if (typeof payload === "string") {
-            terminal.write(payload);
-            return;
-          }
-          const eventId = normalizePtyId(payload.ptyId ?? payload.id);
-          if (eventId && eventId !== ptyIdRef.current) {
-            return;
-          }
-          const chunk = payload.data ?? payload.output;
-          if (chunk) {
-            terminal.write(chunk);
-          }
-        });
+        if (disposed) {
+          close(id);
+          return;
+        }
+        ptyId = id;
+        for (const chunk of pendingOutput) {
+          if (chunk.id === id) terminal.write(chunk.data);
+        }
+        pendingOutput.length = 0;
+        setStatus("Terminal attached");
+        sendResize();
       } catch (error) {
-        terminal.writeln(`\r\n[pty_create/listen error] ${String(error)}`);
+        pendingOutput.length = 0;
+        detachEvent?.();
+        detachEvent = undefined;
+        if (!disposed) {
+          setStatus("Could not attach terminal");
+          terminal.writeln(`\r\n[terminal startup error] ${String(error)}`);
+        }
       }
     };
 
     bootstrap();
 
     return () => {
+      disposed = true;
       observer.disconnect();
       detachInput.dispose();
-      if (detachEvent) {
-        detachEvent();
-      }
-      const id = ptyIdRef.current;
-      if (id) {
-        void closePty({ id });
-      }
+      detachEvent?.();
+      pendingOutput.length = 0;
+      if (ptyId !== null) close(ptyId);
       terminal.dispose();
-      ptyIdRef.current = null;
     };
-  }, []);
+  }, [cwd, taskId, member, createPty, writePty, resizePty, closePty]);
 
   return (
-    <div ref={hostRef} className="nodrag nowheel nopan h-[300px] w-[600px]" />
+    <div className="nodrag nowheel nopan">
+      <div role="status" className="px-3 py-1 text-xs text-slate-400">
+        {status}
+      </div>
+      <div ref={hostRef} className="h-[300px] w-[600px]" />
+    </div>
   );
 }
 

@@ -23,11 +23,11 @@ The screenshots in this README show placeholder data.
 
 ## Screens
 
-Click an agent node to open its terminal.
+Click an agent node to open its terminal. The expanded node shows whether the terminal is still opening, attached, or failed to attach.
 
 ![Leader node expanded into a terminal](images/terminal.png)
 
-The cockpit list manages cockpit entries and opens them.
+The cockpit list manages cockpit entries and opens them. Search matches every space-separated term across the ID, name, working directory, task, and member, regardless of case.
 
 ![Cockpit list with search, create, open and delete](images/cockpits.png)
 
