@@ -4,19 +4,18 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "xterm";
 import "xterm/css/xterm.css";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { PtyId } from "../ptyApi";
 import { usePtyMutations } from "../hooks/usePtyMutations";
 
 type PtyOutputPayload =
   | string
   | {
-      id?: PtyId;
-      ptyId?: PtyId;
+      id?: string | number;
+      ptyId?: string | number;
       data?: string;
       output?: string;
     };
 
-function normalizePtyId(id: PtyId | null | undefined): string | null {
+function normalizePtyId(id: string | number | null | undefined): string | null {
   if (id === null || id === undefined) {
     return null;
   }

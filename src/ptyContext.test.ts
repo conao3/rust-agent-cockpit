@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resolvePtyCreateContext } from "./App";
+import { resolvePtyCreateContext } from "./ptyContext";
 
 describe("resolvePtyCreateContext", () => {
   it("parses pty/agent/cwd from query parameters", () => {

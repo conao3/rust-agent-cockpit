@@ -78,11 +78,6 @@ const CLAUDE_HOOK_SPECS: [ClaudeHookSpec; 5] = [
     },
 ];
 
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
-}
-
 #[derive(Clone, Default)]
 struct PtyManager {
     next_id: Arc<AtomicU64>,
@@ -3676,7 +3671,6 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            greet,
             pty_create,
             pty_write,
             pty_resize,

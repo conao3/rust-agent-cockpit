@@ -1,7 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export type PtyId = string | number;
-
 export type PtyCreateRequest = {
   cols: number;
   rows: number;
