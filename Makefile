@@ -21,6 +21,7 @@ test:
 	pnpm test
 	pnpm check:agents-contract
 	pnpm check:invoke-contract
+	pnpm check:forbidden-chars
 
 .PHONY: lint
 lint:

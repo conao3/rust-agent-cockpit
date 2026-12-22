@@ -71,6 +71,9 @@ jobs:
       - name: Check invoke contract
         run: pnpm check:invoke-contract
 
+      - name: Check forbidden characters
+        run: pnpm check:forbidden-chars
+
       - name: Check unused frontend exports and dependencies
         run: pnpm exec knip
 

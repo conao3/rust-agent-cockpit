@@ -1,4 +1,4 @@
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -9,8 +9,8 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError,
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -4530,13 +4530,11 @@ mod tests {
                 event.hook_event.as_ref().map(|value| value.kind),
                 Some(expected_hook)
             );
-            assert!(
-                event
-                    .hook_event
-                    .as_ref()
-                    .and_then(|value| value.raw_hook_event.as_deref())
-                    .is_some()
-            );
+            assert!(event
+                .hook_event
+                .as_ref()
+                .and_then(|value| value.raw_hook_event.as_deref())
+                .is_some());
         }
     }
 
@@ -4909,16 +4907,12 @@ mod tests {
         opened.insert(a_dir.to_string_lossy().to_string());
         let entries = list_worktrees(&repo_root, &basedir, &opened).unwrap();
         assert_eq!(entries.len(), 2);
-        assert!(
-            entries
-                .iter()
-                .any(|entry| entry.branch == "feature/con-71-a" && entry.opened)
-        );
-        assert!(
-            entries
-                .iter()
-                .any(|entry| entry.branch == "feature/con-71-b" && !entry.opened)
-        );
+        assert!(entries
+            .iter()
+            .any(|entry| entry.branch == "feature/con-71-a" && entry.opened));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.branch == "feature/con-71-b" && !entry.opened));
     }
 
     #[test]

@@ -1,0 +1,52 @@
+# AGENTS.md
+
+Repository guidelines and verification contracts for contributors and coding agents working on `agent-cockpit`.
+
+## Verification Commands
+
+Run all commands inside `nix develop` (or ensure Rust `1.100.1`, Node `26`, and `pnpm` `12` are on `PATH`):
+
+```bash
+make test                    # cargo test + vitest + agents/invoke/forbidden-chars contract checks
+make lint                    # pnpm exec knip + cargo clippy --all-targets -- -D warnings
+make build                   # pnpm build (tsc && vite build) + cargo build
+make fmt                     # nix fmt (check mode: nix fmt -- --ci)
+pnpm check:invoke-contract   # verify frontend invoke() calls match Rust tauri::generate_handler! and camelCase request fields
+pnpm check:agents-contract   # verify orchestration role contracts under src/instructions/
+pnpm check:forbidden-chars   # reject U+30FB, U+00B7, and U+2014 in tracked text/source files
+```
+
+## Directory Responsibilities
+
+- `src/`: React 19 + TypeScript frontend
+  - `src/routes/`: `@tanstack/react-router` route views and UI tests
+  - `src/components/`: reusable UI panels and React Flow `AgentNode` (`xterm.js` terminal)
+  - `src/*Api.ts`: typed Tauri IPC client wrappers validated with `src/parse.ts`
+  - `src/instructions/`: role-specific multi-agent orchestration contracts (`AGENTS.leader.md`, `AGENTS.member.md`, `AGENTS.orchestrator.md`)
+- `src-tauri/`: Rust + Tauri 2 desktop backend
+  - `src-tauri/src/lib.rs`: PTY manager (`portable-pty`), Git worktree lifecycle, per-worktree Claude Code hooks, JSONL monitoring runner, task lifecycle state machine, and Tauri IPC commands
+  - `src-tauri/tauri.conf.json`: window dimensions (`1440x900`, min `960x640`) and WebView Content Security Policy
+- `scripts/`: static contract and text hygiene guards (`*.mjs`)
+- `docs/`: design specifications (`docs/design-pencil.md`, `docs/design-pencil.pen`) and operational notes
+
+## React and TypeScript Rules
+
+- Do not use `<p>` tags in JSX; use `<div>` for text containers.
+- Use TanStack Query (`useQuery`, `useQueries`, `useMutation`) for all data fetching and mutations; do not use manual `useState` + `useEffect` loading patterns.
+- Use `function` declarations for top-level functions and component event handlers instead of arrow function variables.
+- Prefer `satisfies` and `as const` over `as` type assertions; narrow external payloads via `src/parse.ts` and runtime type guards.
+- Do not add inline comments in code files.
+- Keep `typescript` pinned to `~6.0.3` in `package.json` (`scripts/check-tauri-invoke-contract.mjs` depends on the TypeScript AST API).
+- Run `pnpm exec knip` after frontend edits and resolve every unused export or dependency.
+
+## Rust Backend Rules
+
+- Format with `rustfmt` and keep `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` clean.
+- Every `#[tauri::command]` registered in `tauri::generate_handler![...]` must accept a `req` request struct annotated with `#[serde(rename_all = "camelCase")]` and stay synchronized with `pnpm check:invoke-contract`.
+- Recover poisoned `Mutex` guards via `lock_unpoisoned`, write state/config files atomically via temporary file + rename, and clean up temporary test directories via RAII guards.
+
+## Text Hygiene and Git Conventions
+
+- Never introduce `U+30FB`, `U+00B7`, or `U+2014` in source code, comments, or documentation.
+- Keep trailing newlines at end of file with no trailing whitespace; run `make fmt` before committing.
+- Do not commit unless explicitly instructed. Use concise lowercase English commit messages without `Co-authored-by` trailers.

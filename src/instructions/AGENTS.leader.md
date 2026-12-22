@@ -179,4 +179,4 @@ Leader must keep Linear state and evidence synchronized:
 For UI tasks, include Pencil MCP check in implementation and review.
 Design source:
 
-- `/home/conao/ghq/github.com/conao3/rust-agent-cockpit/docs/design-pencil.pen`
+- `docs/design-pencil.pen`

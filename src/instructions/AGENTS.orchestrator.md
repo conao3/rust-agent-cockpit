@@ -272,5 +272,5 @@ Log at minimum:
 For UI tasks:
 
 - verify implementation via Pencil MCP
-- design source: `/home/conao/ghq/github.com/conao3/rust-agent-cockpit/docs/design-pencil.pen`
+- design source: `docs/design-pencil.pen`
 - include this reference in dispatch and review checklist

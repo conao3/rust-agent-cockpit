@@ -78,7 +78,11 @@
           treefmt = {
             projectRootFile = "flake.nix";
             programs.nixfmt.enable = true;
-            programs.rustfmt.enable = true;
+            programs.rustfmt = {
+              enable = true;
+              package = pkgs.rustToolchain;
+              edition = "2021";
+            };
             programs.prettier.enable = true;
             settings.global.excludes = [
               "pnpm-lock.yaml"

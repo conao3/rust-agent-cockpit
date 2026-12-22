@@ -4,222 +4,147 @@
 
 <p align="center"><a href="https://github.com/conao3/rust-agent-cockpit/actions/workflows/required-frontend-check.yml"><img src="https://github.com/conao3/rust-agent-cockpit/actions/workflows/required-frontend-check.yml/badge.svg?branch=master" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-agent-cockpit" alt="License"></a> <a href="https://github.com/conao3/rust-agent-cockpit/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-agent-cockpit?style=flat" alt="GitHub stars"></a></p>
 
-<p align="center"><a href="#concept">Concept</a> | <a href="#architecture">Architecture</a> | <a href="#development-setup">Development Setup</a> | <a href="#development-roadmap">Development Roadmap</a></p>
+<p align="center"><a href="#quick-start">Quick Start</a> | <a href="#before-and-after">Before and After</a> | <a href="#architecture">Architecture</a> | <a href="#development-setup">Development Setup</a></p>
 
-<h1>agent-cockpit</h1>
+# agent-cockpit
 
-A Tauri desktop application for running and orchestrating multiple AI agents as a team.
-Each agent runs in its own PTY terminal window. Windows are connected by edges (lines) that define communication channels between agents.
+Running multiple coding agents across separate terminal windows quickly breaks down: branch checkouts collide in a shared working directory, global `~/.claude/settings.json` hooks leak across unrelated projects, and you cannot see at a glance which agent is waiting for input, actively running tools, or breaching its ACK/heartbeat SLA.
 
-## Concept
+`agent-cockpit` is a Tauri 2 desktop application (`x86_64-linux` and `aarch64-darwin`) that places each agent in an isolated Git worktree and embedded `xterm.js` PTY node on a visual team canvas, installs worktree-local Claude Code JSONL hooks automatically, and tracks task lifecycle states in real time.
+
+## Quick Start
+
+Launch the full development environment and desktop cockpit in one command with Nix:
+
+```bash
+nix develop -c make dev
+```
+
+## Before and After
+
+```text
+Before (ad-hoc terminal tabs)
+  tab 1: leader    -> manual copy-paste into member tabs, no delivery dedupe
+  tab 2: member-a  -> branch conflict in shared working tree
+  tab 3: member-b  -> stalled 25m ago with no SLA alert; global ~/.claude polluted
+
+After (agent-cockpit)
+  [Cockpit Canvas]  Leader -> MemberA (.wt/con-101), MemberB (.wt/con-102)
+  [Claude Hooks]    .claude/hooks/cockpit-monitor.sh -> logs/codex/<task_id>/claude-hooks.jsonl
+  [Lifecycle SLA]   CON-101 MemberA: in_progress (ok) | CON-102 MemberB: sent (ACK <= 10m alert)
+```
+
+## Screens
 
 ![Agent graph with a leader connected to two members](images/graph.png)
 
 The screenshots in this README show placeholder data.
 
-- **Window**: A PTY terminal running an agent process (e.g. `claude`). Can be freely positioned and resized like a desktop environment.
-- **Edge**: A directed connection between two windows. Defines which agents can communicate with each other.
-- **Message**: A Linear Issue Comment posted by an agent. cockpit delivers it to the target agent's PTY stdin via the edge.
-
-## Screens
-
-Click an agent node to open its terminal. The expanded node shows whether the terminal is still opening, attached, or failed to attach.
+Click an agent node on the React Flow canvas to attach an embedded `xterm.js` PTY session (`pty_create`, `pty_write`, `pty_resize`, `pty_close`).
 
 ![Leader node expanded into a terminal](images/terminal.png)
 
-The cockpit list manages cockpit entries and opens them. Search matches every space-separated term across the ID, name, working directory, task, and member, regardless of case.
+The cockpit list (`/`) manages saved cockpit entries under `.agent-cockpit/cockpits/` with multi-term search across ID, title, working directory, task, and member.
 
 ![Cockpit list with search, create, open and delete](images/cockpits.png)
 
-Agent settings edits the profile of each agent.
+Agent settings (`/agent-cockpit/:cockpit_id/settings`) edits agent runtime profiles persisted to `.agent-cockpit/agent-settings.toml`.
 
 ![Agent settings form](images/settings.png)
 
 ## Architecture
 
-```
-Frontend (React + TypeScript)
-  - Window manager (DE-like free layout)
-  - SVG edge overlay (graph visualization)
-  - xterm.js terminal emulator
-  - Agent config UI
-  - Worktree management UI
+```text
+Frontend (React 19 + TypeScript + Vite)
+  - TanStack Router multi-screen cockpit shell (src/router.tsx)
+  - TanStack Query state synchronization (src/routes/, src/components/)
+  - React Flow agent graph + xterm.js PTY nodes (src/App.tsx, src/components/AgentNode.tsx)
+  - Task lifecycle & 10m/20m SLA monitor (src/routes/TaskLifecycleRoute.tsx)
+  - Agent TOML profile editor (src/components/AgentSettingsPanel.tsx)
 
-Backend (Rust + Tauri)
-  - PTY process management (portable-pty)
-  - IPC bridge (Tauri commands/events)
-  - Linear API client (message polling / webhook receiver)
-  - Claude Code hooks manager
-  - Git worktree manager
+Backend (Rust + Tauri 2)
+  - PTY session lifecycle & UTF-8 stream decoder (portable-pty)
+  - Git worktree manager with branch/path validation and copyignored filtering
+  - Per-worktree Claude Code hook installer (.claude/settings.json + cockpit-monitor.sh)
+  - JSONL monitoring runner with persisted byte offsets and bounded dedupe caches
+  - Comment routing & task lifecycle state machine
 ```
 
 ## Tech Stack
 
-| Layer             | Technology                           |
-| ----------------- | ------------------------------------ |
-| Desktop framework | Tauri 2                              |
-| Frontend          | React 19, TypeScript, Vite           |
-| Backend           | Rust 1.100.1 (`rust-toolchain.toml`) |
-| Package manager   | pnpm 12, Node 26                     |
-| Formatter         | treefmt (nixfmt, rustfmt, prettier)  |
-| Platforms         | x86_64-linux, aarch64-darwin         |
-
-## Agent Messaging
-
-Agents communicate through **Linear Issue Comments** as the message transport layer.
-
-### Flow
-
-1. Agent A posts a comment on a Linear Issue addressed to Agent B
-2. cockpit receives the comment via Linear Webhook (or polling as fallback)
-3. cockpit checks the edge graph: is Agent A connected to Agent B?
-4. If connected, cockpit injects the comment body into Agent B's PTY stdin
-
-### Linear Setup
-
-- Each agent is associated with a Linear Issue (its task)
-- Comments on that Issue are the agent's inbox
-- `LINEAR_API_KEY` must be set in the environment
-- Webhook endpoint is started by cockpit at launch (fallback: polling interval configurable in settings)
-
-![](./.github/img/agent-cockpit-linear.png)
-
-Sample linear project.
+| Layer             | Technology                                                                |
+| ----------------- | ------------------------------------------------------------------------- |
+| Desktop framework | Tauri 2 (CSP-enabled WebView)                                             |
+| Frontend          | React 19, TypeScript 6.0, TanStack Router & Query, Tailwind CSS 4, Vite 8 |
+| Backend           | Rust 1.100.1 (`rust-toolchain.toml`), `portable-pty`                      |
+| Package manager   | pnpm 12, Node 26                                                          |
+| Formatter         | `treefmt` (`nixfmt`, `rustfmt`, `prettier`)                               |
+| Platforms         | `x86_64-linux`, `aarch64-darwin`                                          |
 
 ## Claude Code State Monitoring
 
-cockpit monitors each agent's state using **Claude Code hooks**.
-The monitoring runner is backend-resident and starts automatically with the Tauri backend.
-No manual orchestrator watch process is required.
+`agent-cockpit` monitors agent activity through worktree-local **Claude Code hooks** without touching `~/.claude/settings.json`:
 
-### States
+1. When a PTY or worktree hook setup runs with a `taskId` and `member`, `agent-cockpit` writes `.claude/hooks/cockpit-monitor.sh` (`0755`) and `.claude/settings.json` inside that worktree directory (preserving any non-cockpit hooks already present).
+2. Each hook invocation validates its arguments (`[A-Za-z0-9._-]`) and appends a JSONL event line (`>>`) to `logs/codex/<task_id>/claude-hooks.jsonl`.
+3. The backend monitoring runner tails `logs/codex/**/*.jsonl` using persisted byte offsets and emits `monitoring-lifecycle` and `monitoring-hook` Tauri events to the UI.
 
-| State             | Hook event    | UI indicator  |
-| ----------------- | ------------- | ------------- |
-| Waiting for input | `Stop`        | Green border  |
-| Executing tool    | `PostToolUse` | Yellow border |
-| Thinking          | `PreToolUse`  | Blue border   |
-| Error             | non-zero exit | Red border    |
+### Configured Claude Hook Events (`CLAUDE_HOOK_SPECS`)
 
-### Hook Isolation
+| Claude Hook Event    | Emitted Hook State | Hook Activity Kind | Lifecycle State |
+| -------------------- | ------------------ | ------------------ | --------------- |
+| `Stop`               | `human_turn`       | `input_wait`       | `ack`           |
+| `PreToolUse`         | `tool_running`     | `tool_running`     | `in_progress`   |
+| `PostToolUse`        | `tool_running`     | `tool_running`     | `in_progress`   |
+| `TaskCompleted`      | `done`             | `completed`        | `done`          |
+| `PostToolUseFailure` | `failed`           | `error`            | `failed`        |
 
-To avoid polluting the user's global `~/.claude/settings.json`, cockpit manages hooks at the **worktree level**:
+## Agent Comment Routing
 
-- On worktree creation, cockpit writes `.claude/settings.json` inside the worktree directory
-- Hook scripts report agent state to cockpit via a local Unix socket (or named pipe on Windows)
-- The user's global Claude configuration is never modified
+`agent-cockpit` exposes Tauri IPC commands (`linear_ingest_webhook_comment` and `linear_ingest_poll_comments`, accessible from `/agent-cockpit/:cockpit_id/inbox`) that normalize `@Member` mentions, suppress duplicate comment keys, and write routed payloads into the active PTY session registered for `(taskId, member)`. No external HTTP webhook listener or background Linear API polling client is started automatically in the current build.
 
 ## Worktree Management
 
-Each agent runs inside its own **git worktree**, keeping branches isolated.
+Each agent can run inside an isolated **Git worktree** under `basedir` (for example `.wt/<branch-slug>`):
 
-### Configuration (per repository)
-
-| Key           | Description                                                        |
-| ------------- | ------------------------------------------------------------------ |
-| `basedir`     | Directory where worktrees are created                              |
-| `hook`        | Shell command to run after worktree creation (e.g. `pnpm install`) |
-| `deletehook`  | Shell command to run before worktree deletion                      |
-| `copyignored` | Copy `.gitignore`-listed files (e.g. `.env`) into new worktrees    |
-
-### Lifecycle
-
-1. User opens a new agent window in cockpit
-2. cockpit creates a git worktree in `basedir/<branch-name>`
-3. cockpit runs `hook` inside the worktree
-4. cockpit writes `.claude/settings.json` with hook definitions
-5. cockpit spawns the agent process (PTY) in the worktree directory
-6. Window title bar shows the worktree branch name
-7. On window close: cockpit runs `deletehook`, then removes the worktree
+| Key           | Description                                                                                                                                              |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `basedir`     | Directory under the repository where worktrees are created                                                                                               |
+| `hook`        | Optional shell command executed inside the worktree after creation                                                                                       |
+| `deletehook`  | Optional shell command executed before worktree removal                                                                                                  |
+| `copyignored` | Copies `.gitignore` entries (such as `.env`) while skipping symlinks and heavy build caches (`node_modules`, `target`, `dist`, `.direnv`, `logs`, `.wt`) |
 
 ## Development Setup
 
 ### Prerequisites
 
-Using Nix (recommended):
+Enter the reproducible Nix development shell:
 
 ```bash
 nix develop
 ```
 
-Or manually: Rust 1.100.1 (pinned in `rust-toolchain.toml`; rustup installs it), Node 26, pnpm 12.
+Or install manually: Rust `1.100.1` (`rust-toolchain.toml`), Node `26`, and `pnpm` `12`.
 
 ### Commands
 
 ```bash
-make install    # install frontend dependencies
-make dev        # launch Tauri app in development mode
-make dev-web    # launch frontend only (browser)
-make build      # build the Rust backend (debug)
-make test       # run the Rust tests
-make lint       # run knip
-make fmt        # format all code (nix fmt)
-make clean      # remove build artifacts
+make install    # install frontend dependencies (pnpm install)
+make dev        # launch Tauri desktop app in development mode
+make dev-web    # launch Vite frontend server only
+make build      # build frontend bundle (tsc && vite build) and Rust backend
+make test       # run Rust tests, frontend Vitest suite, and contract checks
+make lint       # run knip and cargo clippy --all-targets -- -D warnings
+make fmt        # format all files with nix fmt (treefmt)
+make clean      # remove node_modules, dist, and Cargo build artifacts
 ```
 
-### Contract Guards (Local)
+### Contract and Hygiene Guards
 
 ```bash
 pnpm check:agents-contract
 pnpm check:invoke-contract
+pnpm check:forbidden-chars
 ```
 
-## MVP
-
-The first milestone (Phase 6) targets a **3-agent configuration**:
-
-- 1 Leader agent
-- 2 Member agents
-
-The leader receives a task from the human operator, breaks it down, and delegates to the two members via Linear Issue Comments. Members execute and report back.
-
-## Development Roadmap
-
-| Phase | Milestone              | Key deliverables                             |
-| ----- | ---------------------- | -------------------------------------------- |
-| 0     | Project setup          | flake.nix, Makefile, base dependencies       |
-| 1     | PTY foundation         | portable-pty backend, xterm.js frontend, IPC |
-| 2     | Window management      | DE-like layout, drag, resize, z-order        |
-| 3     | Graph UI               | SVG edge overlay, edge create/delete         |
-| 4     | Message routing        | Linear webhook/polling, PTY stdin injection  |
-| 4b    | Agent state monitoring | Claude Code hooks, per-worktree settings     |
-| 5     | Agent config GUI       | Config model, TOML persistence, settings UI  |
-| 5b    | Worktree management    | git worktree lifecycle, UI                   |
-| 6     | MVP integration        | 3-agent demo, end-to-end validation          |
-
-All tasks are tracked in the [Linear project](https://linear.app/conao3/project/rust-agent-cockpit-2c9d205c0d4d).
-
-## Agent Working Instructions
-
-> Read this section before starting any implementation work.
-
-### Before you start
-
-1. Read this README in full
-2. Check your assigned Linear Issue for the task description and acceptance criteria
-3. Confirm which Phase your task belongs to — do not implement features from later phases
-4. Create or switch to the appropriate git worktree for your branch
-
-### Branch naming
-
-Follow the Linear-generated branch name shown on each Issue (e.g. `conao3/con-21-pty-backend`).
-
-### Code style
-
-- No comments in code
-- Use `Makefile` targets to install, run, build, test, lint, and format; the `scripts` in `package.json` hold the frontend, Tauri CLI, and contract check commands
-- TypeScript: use `as const` to narrow types
-- Rust: standard `rustfmt` formatting
-- File endings: newline at end of file, no trailing whitespace
-
-### Committing
-
-- Do not commit unless explicitly instructed
-- Commit messages: lowercase English, no `Co-authored-by`
-- Run `make fmt` before committing
-
-### Completing a task
-
-1. Ensure the feature works end-to-end
-2. Update the Linear Issue status to Done
-3. Post a summary comment on the Linear Issue describing what was implemented
+Contributor and coding-agent rules live in [AGENTS.md](AGENTS.md).

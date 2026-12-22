@@ -79,7 +79,7 @@ function taskQueryKey(taskId: string, member: string) {
 
 function formatElapsed(elapsedMs: number | null): string {
   if (elapsedMs === null) {
-    return "—";
+    return "-";
   }
   if (elapsedMs < 1_000) {
     return "0s ago";

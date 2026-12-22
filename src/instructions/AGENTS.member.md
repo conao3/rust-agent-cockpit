@@ -130,5 +130,5 @@ Linear:
 UI design verification:
 
 - verify UI tasks against Pencil MCP design source
-- `/home/conao/ghq/github.com/conao3/rust-agent-cockpit/docs/design-pencil.pen`
+- `docs/design-pencil.pen`
 - mention intentional deviations in final handoff

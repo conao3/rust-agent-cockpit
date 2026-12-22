@@ -85,8 +85,8 @@ Each agent is associated with one Linear Issue (its current task). Other agents 
 
 cockpit monitors for new comments via:
 
-1. **Linear Webhook** (preferred) — push notification when a comment is created
-2. **Polling** (fallback) — cockpit polls the Linear API at a configurable interval
+1. **Linear Webhook** (preferred): push notification when a comment is created
+2. **Polling** (fallback): cockpit polls the Linear API at a configurable interval
 
 When a comment arrives, cockpit checks the edge graph and injects the comment body into the target agent's PTY stdin.
 

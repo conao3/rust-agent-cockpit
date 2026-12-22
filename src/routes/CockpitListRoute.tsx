@@ -19,11 +19,11 @@ function statusLabel(row: CockpitDocument): string {
 }
 
 function agentLabel(row: CockpitDocument): string {
-  return row.member ?? "—";
+  return row.member ?? "-";
 }
 
 function lastUsedLabel(): string {
-  return "—";
+  return "-";
 }
 
 export function CockpitListRoute() {
