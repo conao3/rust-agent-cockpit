@@ -7,32 +7,6 @@ on:
       - master
 
 jobs:
-  agents-contract:
-    name: agents-contract
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7.0.1
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6.1.1
-        with:
-          version: 12.9.0
-          run_install: false
-
-      - name: Setup Node
-        uses: actions/setup-node@v7.2.0
-        with:
-          node-version: 26
-          cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Check AGENTS contract completeness
-        run: pnpm check:agents-contract
-
   backend-monitoring-contract:
     name: backend-monitoring-contract
     runs-on: ubuntu-latest
@@ -59,34 +33,14 @@ jobs:
             libsoup-3.0-dev \
             libwebkit2gtk-4.1-dev
 
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+
+      - name: Run Clippy lints
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
       - name: Run backend lifecycle contract tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
-
-  invoke-contract:
-    name: invoke-contract
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7.0.1
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6.1.1
-        with:
-          version: 12.9.0
-          run_install: false
-
-      - name: Setup Node
-        uses: actions/setup-node@v7.2.0
-        with:
-          node-version: 26
-          cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Check invoke contract
-        run: pnpm check:invoke-contract
 
   frontend-build:
     name: frontend-build
@@ -110,6 +64,18 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Check AGENTS contract completeness
+        run: pnpm check:agents-contract
+
+      - name: Check invoke contract
+        run: pnpm check:invoke-contract
+
+      - name: Check unused frontend exports and dependencies
+        run: pnpm exec knip
+
+      - name: Run frontend unit tests
+        run: pnpm test
 
       - name: Build frontend
         run: pnpm build

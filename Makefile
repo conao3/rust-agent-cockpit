@@ -12,15 +12,20 @@ dev-web: install
 
 .PHONY: build
 build:
+	pnpm build
 	$(MAKE) -C src-tauri build
 
 .PHONY: test
 test:
 	$(MAKE) -C src-tauri test
+	pnpm test
+	pnpm check:agents-contract
+	pnpm check:invoke-contract
 
 .PHONY: lint
 lint:
-	npx knip
+	pnpm exec knip
+	$(MAKE) -C src-tauri clippy
 
 .PHONY: fmt
 fmt:

@@ -8,8 +8,10 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "test": "vitest run",
+    "knip": "knip",
     "check:agents-contract": "node scripts/check-agents-contract-completeness.mjs",
     "check:invoke-contract": "node scripts/check-tauri-invoke-contract.mjs",
+    "check:forbidden-chars": "node scripts/check-forbidden-chars.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

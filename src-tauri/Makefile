@@ -16,7 +16,7 @@ fmt-check:
 
 .PHONY: clippy
 clippy:
-	cargo clippy
+	cargo clippy --all-targets -- -D warnings
 
 .PHONY: test
 test:
