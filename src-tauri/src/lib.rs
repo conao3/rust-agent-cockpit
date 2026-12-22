@@ -674,6 +674,35 @@ fn default_shell() -> String {
     std::env::var("SHELL").unwrap_or_else(|_| "sh".to_string())
 }
 
+const COPYIGNORED_EXCLUDED_REL_PATHS: [&str; 8] = [
+    ".direnv",
+    "node_modules",
+    "target",
+    "src-tauri/target",
+    "dist",
+    "logs",
+    "src-tauri/logs",
+    ".wt",
+];
+
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn normalize_comparable_path(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| lexical_normalize_path(path))
+}
+
 fn worktree_slug(branch: &str) -> String {
     branch.trim().replace(['/', '\\', ' '], "-")
 }
@@ -683,8 +712,31 @@ fn validate_worktree_branch(branch: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("branch must not be empty".to_string());
     }
-    if trimmed == "." || trimmed == ".." {
-        return Err("branch must not be dot path".to_string());
+    if trimmed == "." || trimmed == ".." || trimmed == "@" {
+        return Err("branch must be a valid Git branch name".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("branch must not start with '-'".to_string());
+    }
+    if trimmed.starts_with('/') || trimmed.ends_with('/') || trimmed.ends_with('.') {
+        return Err("branch must not start or end with '/' or end with '.'".to_string());
+    }
+    if trimmed.contains("..") || trimmed.contains("@{") || trimmed.contains("//") {
+        return Err("branch contains forbidden sequence ('..', '@{', or '//')".to_string());
+    }
+    if trimmed.chars().any(|ch| {
+        ch.is_control()
+            || ch.is_whitespace()
+            || matches!(ch, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    }) {
+        return Err("branch contains invalid characters".to_string());
+    }
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment.starts_with('.') || segment.ends_with(".lock") {
+            return Err(
+                "branch path components must not start with '.' or end with '.lock'".to_string(),
+            );
+        }
     }
     Ok(trimmed.to_string())
 }
@@ -768,6 +820,25 @@ fn run_shell_hook(cwd: &Path, hook: &str, label: &str) -> Result<(), String> {
     ))
 }
 
+fn should_skip_ignored_entry(entry: &str) -> bool {
+    let normalized = entry.trim().trim_matches('/').replace('\\', "/");
+    if normalized.is_empty() {
+        return true;
+    }
+    for excluded in COPYIGNORED_EXCLUDED_REL_PATHS {
+        if normalized == excluded
+            || normalized
+                .strip_prefix(excluded)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return true;
+        }
+    }
+    normalized
+        .split('/')
+        .any(|segment| matches!(segment, ".direnv" | "node_modules" | "target" | ".wt"))
+}
+
 fn copy_ignored_entries(repo_root: &Path, worktree_dir: &Path) -> Result<(), String> {
     let output = git_command_in_dir(
         repo_root,
@@ -789,19 +860,23 @@ fn copy_ignored_entries(repo_root: &Path, worktree_dir: &Path) -> Result<(), Str
         .map_err(|e| format!("parse ignored entries output failed: {e}"))?;
     for line in stdout.lines() {
         let entry = line.trim().trim_end_matches('/');
-        if entry.is_empty() {
+        if should_skip_ignored_entry(entry) {
             continue;
         }
         let from = repo_root.join(entry);
-        if !from.exists() {
+        let meta = match fs::symlink_metadata(&from) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
             continue;
         }
         let to = worktree_dir.join(entry);
-        if from.is_dir() {
+        if meta.is_dir() {
             copy_dir_recursive_if_missing(&from, &to)?;
             continue;
         }
-        if to.exists() {
+        if !meta.is_file() || fs::symlink_metadata(&to).is_ok() {
             continue;
         }
         if let Some(parent) = to.parent() {
@@ -819,18 +894,35 @@ fn copy_ignored_entries(repo_root: &Path, worktree_dir: &Path) -> Result<(), Str
 }
 
 fn copy_dir_recursive_if_missing(from: &Path, to: &Path) -> Result<(), String> {
-    if !to.exists() {
+    if let Ok(existing_to) = fs::symlink_metadata(to) {
+        if existing_to.file_type().is_symlink() || !existing_to.is_dir() {
+            return Ok(());
+        }
+    } else {
         fs::create_dir_all(to).map_err(|e| format!("create dir failed: {e}"))?;
     }
     for entry in fs::read_dir(from).map_err(|e| format!("read dir failed: {e}"))? {
         let entry = entry.map_err(|e| format!("read dir entry failed: {e}"))?;
+        let file_name = entry.file_name();
+        if file_name
+            .to_str()
+            .is_some_and(|name| matches!(name, ".direnv" | "node_modules" | "target" | ".wt"))
+        {
+            continue;
+        }
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("read dir entry file type failed: {e}"))?;
+        if file_type.is_symlink() {
+            continue;
+        }
         let child_from = entry.path();
-        let child_to = to.join(entry.file_name());
-        if child_from.is_dir() {
+        let child_to = to.join(&file_name);
+        if file_type.is_dir() {
             copy_dir_recursive_if_missing(&child_from, &child_to)?;
             continue;
         }
-        if child_to.exists() {
+        if !file_type.is_file() || fs::symlink_metadata(&child_to).is_ok() {
             continue;
         }
         fs::copy(&child_from, &child_to).map_err(|e| {
@@ -844,6 +936,42 @@ fn copy_dir_recursive_if_missing(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn verify_existing_worktree_branch(
+    repo_root: &Path,
+    worktree_dir: &Path,
+    expected_branch: &str,
+) -> Result<(), String> {
+    let output = git_command_in_dir(repo_root, &["worktree", "list", "--porcelain", "-z"])?;
+    if !output.status.success() {
+        return Err(format!(
+            "git worktree list failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|e| format!("parse git worktree list output failed: {e}"))?;
+    let expected_dir = normalize_comparable_path(worktree_dir);
+    for record in parse_git_worktree_list_porcelain(&stdout)? {
+        let candidate_dir = normalize_comparable_path(Path::new(&record.worktree_dir));
+        if candidate_dir == expected_dir {
+            if record.branch.as_deref() == Some(expected_branch) {
+                return Ok(());
+            }
+            return Err(format!(
+                "worktree directory collision at {}: registered branch is {:?}, requested '{}'",
+                worktree_dir.display(),
+                record.branch,
+                expected_branch
+            ));
+        }
+    }
+    Err(format!(
+        "target worktree directory already exists and is not registered to branch '{}': {}",
+        expected_branch,
+        worktree_dir.display()
+    ))
+}
+
 fn ensure_worktree_created(
     repo_root: &Path,
     branch: &str,
@@ -851,8 +979,10 @@ fn ensure_worktree_created(
     copyignored: bool,
     hook: Option<&str>,
 ) -> Result<(PathBuf, bool), String> {
-    let worktree_dir = resolve_worktree_dir(basedir, branch)?;
-    if worktree_dir.exists() {
+    let branch = validate_worktree_branch(branch)?;
+    let worktree_dir = resolve_worktree_dir(basedir, &branch)?;
+    if fs::symlink_metadata(&worktree_dir).is_ok() {
+        verify_existing_worktree_branch(repo_root, &worktree_dir, &branch)?;
         return Ok((worktree_dir, false));
     }
     if let Some(parent) = worktree_dir.parent() {
@@ -860,12 +990,15 @@ fn ensure_worktree_created(
     }
 
     let worktree_dir_str = worktree_dir.to_string_lossy().to_string();
-    let output = if branch_exists(repo_root, branch)? {
-        git_command_in_dir(repo_root, &["worktree", "add", &worktree_dir_str, branch])?
+    let output = if branch_exists(repo_root, &branch)? {
+        git_command_in_dir(
+            repo_root,
+            &["worktree", "add", "--", &worktree_dir_str, &branch],
+        )?
     } else {
         git_command_in_dir(
             repo_root,
-            &["worktree", "add", "-b", branch, &worktree_dir_str],
+            &["worktree", "add", "-b", &branch, "--", &worktree_dir_str],
         )?
     };
     if !output.status.success() {
@@ -896,14 +1029,12 @@ fn remove_worktree(
     if let Some(hook) = deletehook {
         run_shell_hook(worktree_dir, hook, "deletehook")?;
     }
-    let mut args = vec![
-        "worktree".to_string(),
-        "remove".to_string(),
-        worktree_dir.to_string_lossy().to_string(),
-    ];
+    let mut args = vec!["worktree".to_string(), "remove".to_string()];
     if force {
         args.push("--force".to_string());
     }
+    args.push("--".to_string());
+    args.push(worktree_dir.to_string_lossy().to_string());
     let arg_refs = args.iter().map(String::as_str).collect::<Vec<_>>();
     let output = git_command_in_dir(repo_root, &arg_refs)?;
     if !output.status.success() {
@@ -913,6 +1044,20 @@ fn remove_worktree(
         ));
     }
     Ok(true)
+}
+
+fn remove_worktree_for_branch(
+    repo_root: &Path,
+    worktree_dir: &Path,
+    expected_branch: &str,
+    deletehook: Option<&str>,
+    force: bool,
+) -> Result<bool, String> {
+    if fs::symlink_metadata(worktree_dir).is_err() {
+        return Ok(false);
+    }
+    verify_existing_worktree_branch(repo_root, worktree_dir, expected_branch)?;
+    remove_worktree(repo_root, worktree_dir, deletehook, force)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -974,22 +1119,27 @@ fn list_worktrees(
     let stdout = String::from_utf8(output.stdout)
         .map_err(|e| format!("parse git worktree list output failed: {e}"))?;
     let mut items = Vec::new();
-    let basedir = fs::canonicalize(basedir).unwrap_or_else(|_| basedir.to_path_buf());
+    let normalized_basedir = normalize_comparable_path(basedir);
+    let normalized_opened: HashSet<PathBuf> = opened_sessions
+        .iter()
+        .map(|entry| normalize_comparable_path(Path::new(entry)))
+        .collect();
     for record in parse_git_worktree_list_porcelain(&stdout)? {
-        let worktree_dir = PathBuf::from(record.worktree_dir);
-        if !worktree_dir.starts_with(&basedir) {
+        let raw_worktree_dir = PathBuf::from(&record.worktree_dir);
+        let normalized_worktree_dir = normalize_comparable_path(&raw_worktree_dir);
+        if !normalized_worktree_dir.starts_with(&normalized_basedir) {
             continue;
         }
         let Some(branch) = record.branch else {
             continue;
         };
-        let key = worktree_dir.to_string_lossy().to_string();
+        let key = normalized_worktree_dir.to_string_lossy().to_string();
         items.push(WorktreeListItem {
             branch: branch.clone(),
-            worktree_dir: key.clone(),
+            worktree_dir: key,
             title: branch,
-            opened: opened_sessions.contains(&key),
-            exists: worktree_dir.exists(),
+            opened: normalized_opened.contains(&normalized_worktree_dir),
+            exists: normalized_worktree_dir.exists(),
         });
     }
     items.sort_by(|a, b| a.branch.cmp(&b.branch));
@@ -1174,11 +1324,26 @@ task_id="$2"
 member="$3"
 state="$4"
 hook_event="$5"
+if [ -z "$log_file" ] || [ -z "$task_id" ] || [ -z "$member" ] || [ -z "$state" ] || [ -z "$hook_event" ]; then
+  exit 1
+fi
+for token in "$task_id" "$member" "$state" "$hook_event"; do
+  case "$token" in
+    *[!A-Za-z0-9._-]*)
+      exit 1
+      ;;
+  esac
+done
 mkdir -p "$(dirname "$log_file")"
 if [ ! -t 0 ]; then
   cat >/dev/null || true
 fi
-timestamp="$(date +%s 2>/dev/null || printf '0')"
+timestamp="$(date +%s 2>/dev/null || true)"
+case "$timestamp" in
+  ''|*[!0-9]*)
+    exit 1
+    ;;
+esac
 printf '{{"source":"{}","task_id":"%s","member":"%s","state":"%s","hook_event":"%s","timestamp":%s}}\n' \
   "$task_id" "$member" "$state" "$hook_event" "$timestamp" >> "$log_file"
 "#,
@@ -1467,6 +1632,63 @@ fn upsert_claude_settings(
     write_file_if_changed(settings_path, &body_with_newline)
 }
 
+fn validate_worktree_hook_target_dir(
+    worktree_dir: &Path,
+    cockpit_root: &Path,
+) -> Result<(), String> {
+    if !worktree_dir.exists() || !worktree_dir.is_dir() {
+        return Err(format!(
+            "worktree_dir must be an existing directory: {}",
+            worktree_dir.display()
+        ));
+    }
+    let canonical_target = fs::canonicalize(worktree_dir).map_err(|e| {
+        format!(
+            "canonicalize worktree_dir failed for {}: {e}",
+            worktree_dir.display()
+        )
+    })?;
+    let canonical_root = if cockpit_root.exists() {
+        fs::canonicalize(cockpit_root).map_err(|e| {
+            format!(
+                "canonicalize cockpit_root failed for {}: {e}",
+                cockpit_root.display()
+            )
+        })?
+    } else {
+        lexical_normalize_path(cockpit_root)
+    };
+    if canonical_target.starts_with(&canonical_root) {
+        return Ok(());
+    }
+
+    if cockpit_root.exists() {
+        if let Ok(output) =
+            git_command_in_dir(&canonical_root, &["worktree", "list", "--porcelain", "-z"])
+        {
+            if output.status.success() {
+                if let Ok(stdout) = String::from_utf8(output.stdout) {
+                    if let Ok(records) = parse_git_worktree_list_porcelain(&stdout) {
+                        let allowed = records.iter().any(|record| {
+                            let registered =
+                                normalize_comparable_path(Path::new(&record.worktree_dir));
+                            canonical_target.starts_with(&registered)
+                        });
+                        if allowed {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Err(format!(
+        "worktree_dir is outside managed repository and registered worktrees: {}",
+        worktree_dir.display()
+    ))
+}
+
 fn ensure_claude_worktree_hooks(
     worktree_dir: &Path,
     task_id: &str,
@@ -1476,12 +1698,7 @@ fn ensure_claude_worktree_hooks(
     validate_monitoring_identity(task_id, member)?;
     let task_id = validate_monitoring_token(task_id, "task_id")?;
     let member = validate_monitoring_token(member, "member")?;
-    if !worktree_dir.exists() || !worktree_dir.is_dir() {
-        return Err(format!(
-            "worktree_dir must be an existing directory: {}",
-            worktree_dir.display()
-        ));
-    }
+    validate_worktree_hook_target_dir(worktree_dir, cockpit_root)?;
 
     let script_path = monitor_script_path(worktree_dir);
     let settings_path = claude_settings_path(worktree_dir);
@@ -2531,16 +2748,15 @@ fn ingest_linear_comment(
 fn claude_prepare_worktree_hooks(
     req: ClaudeWorktreeHooksRequest,
 ) -> Result<ClaudeWorktreeHooksResponse, String> {
-    let worktree_dir = PathBuf::from(req.worktree_dir.trim());
-    let worktree_dir = if worktree_dir.is_absolute() {
-        worktree_dir
-    } else {
-        std::env::current_dir()
-            .map_err(|e| format!("resolve current_dir failed: {e}"))?
-            .join(worktree_dir)
-    };
-    let cockpit_root =
+    let current_dir =
         std::env::current_dir().map_err(|e| format!("resolve current_dir failed: {e}"))?;
+    let cockpit_root = resolve_cockpit_root_from_cwd(&current_dir);
+    let raw_worktree_dir = PathBuf::from(req.worktree_dir.trim());
+    let worktree_dir = if raw_worktree_dir.is_absolute() {
+        raw_worktree_dir
+    } else {
+        cockpit_root.join(raw_worktree_dir)
+    };
     ensure_claude_worktree_hooks(&worktree_dir, &req.task_id, &req.member, &cockpit_root)
 }
 
@@ -2664,9 +2880,15 @@ fn pty_create(
     let route = if let (Some(task_id), Some(member)) = (&req.task_id, &req.member) {
         validate_monitoring_identity(task_id, member)?;
         if let Some(cwd) = &req.cwd {
-            let cockpit_root =
+            let current_dir =
                 std::env::current_dir().map_err(|e| format!("resolve current_dir failed: {e}"))?;
-            ensure_claude_worktree_hooks(&cockpit_root.join(cwd), task_id, member, &cockpit_root)?;
+            let cockpit_root = resolve_cockpit_root_from_cwd(&current_dir);
+            let target_dir = if Path::new(cwd).is_absolute() {
+                PathBuf::from(cwd)
+            } else {
+                cockpit_root.join(cwd)
+            };
+            ensure_claude_worktree_hooks(&target_dir, task_id, member, &cockpit_root)?;
         }
         Some(linear_route_key(task_id, member))
     } else {
@@ -2877,7 +3099,9 @@ fn worktree_open(
         req.copyignored.unwrap_or(false),
         req.hook.as_deref(),
     )?;
-    let key = worktree_dir.to_string_lossy().to_string();
+    let key = normalize_comparable_path(&worktree_dir)
+        .to_string_lossy()
+        .to_string();
     let title = branch.clone();
     let mut sessions = lock_unpoisoned(&manager.sessions);
     sessions.insert(
@@ -2913,7 +3137,9 @@ fn worktree_close(
     let branch = validate_worktree_branch(&req.branch)?;
     let repo_root = ensure_git_root()?;
     let worktree_dir = resolve_worktree_dir(&req.basedir, &branch)?;
-    let key = worktree_dir.to_string_lossy().to_string();
+    let key = normalize_comparable_path(&worktree_dir)
+        .to_string_lossy()
+        .to_string();
     let session = {
         let mut sessions = lock_unpoisoned(&manager.sessions);
         sessions.remove(&key)
@@ -2923,9 +3149,10 @@ fn worktree_close(
         .map(|record| record.title.clone())
         .unwrap_or_else(|| branch.clone());
     let removed = if req.delete_on_close.unwrap_or(false) {
-        remove_worktree(
+        remove_worktree_for_branch(
             &repo_root,
             &worktree_dir,
+            &branch,
             session
                 .as_ref()
                 .and_then(|record| record.deletehook.as_deref()),
@@ -2947,15 +3174,18 @@ fn worktree_delete(req: WorktreeDeleteRequest) -> Result<WorktreeDeleteResponse,
     let branch = validate_worktree_branch(&req.branch)?;
     let repo_root = ensure_git_root()?;
     let worktree_dir = resolve_worktree_dir(&req.basedir, &branch)?;
-    let removed = remove_worktree(
+    let removed = remove_worktree_for_branch(
         &repo_root,
         &worktree_dir,
+        &branch,
         req.deletehook.as_deref(),
         req.force.unwrap_or(false),
     )?;
     Ok(WorktreeDeleteResponse {
         branch: branch.clone(),
-        worktree_dir: worktree_dir.to_string_lossy().to_string(),
+        worktree_dir: normalize_comparable_path(&worktree_dir)
+            .to_string_lossy()
+            .to_string(),
         title: branch,
         removed,
     })
@@ -3967,6 +4197,246 @@ mod tests {
     fn worktree_slug_replaces_separators() {
         assert_eq!(worktree_slug("feature/demo"), "feature-demo");
         assert_eq!(worktree_slug("feature\\demo"), "feature-demo");
+    }
+
+    #[test]
+    fn validate_worktree_branch_rejects_option_injection_and_invalid_refs() {
+        for invalid in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "@",
+            "-f",
+            "--orphan=evil",
+            "feat/../etc",
+            "feat..bar",
+            "feat@{0}",
+            "feat~1",
+            "feat^2",
+            "feat:sub",
+            "feat?sub",
+            "feat*sub",
+            "feat[0]",
+            "feat\\sub",
+            "feat name",
+            "feat\nname",
+            "/feature",
+            "feature/",
+            "feature.",
+            "feature.lock",
+            "feature/.hidden",
+            "feature/sub.lock",
+            "feature//sub",
+        ] {
+            assert!(
+                validate_worktree_branch(invalid).is_err(),
+                "expected branch {invalid:?} to be rejected"
+            );
+        }
+
+        assert_eq!(
+            validate_worktree_branch("feature/con-101_ok").unwrap(),
+            "feature/con-101_ok"
+        );
+    }
+
+    #[test]
+    fn worktree_slug_collision_between_distinct_branches_is_rejected() {
+        let repo_root = init_temp_repo("p03-slug-collision");
+        let basedir = repo_root.join(".wt");
+        fs::create_dir_all(&basedir).unwrap();
+
+        let (first_dir, created) = ensure_worktree_created(
+            &repo_root,
+            "feature/foo",
+            basedir.to_str().unwrap(),
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(created);
+
+        let reuse_same = ensure_worktree_created(
+            &repo_root,
+            "feature/foo",
+            basedir.to_str().unwrap(),
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(!reuse_same.1);
+        assert_eq!(reuse_same.0, first_dir);
+
+        let collision_err = ensure_worktree_created(
+            &repo_root,
+            "feature-foo",
+            basedir.to_str().unwrap(),
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            collision_err.contains("worktree directory collision"),
+            "{collision_err}"
+        );
+
+        let delete_collision_err =
+            remove_worktree_for_branch(&repo_root, &first_dir, "feature-foo", None, true)
+                .unwrap_err();
+        assert!(
+            delete_collision_err.contains("worktree directory collision"),
+            "{delete_collision_err}"
+        );
+        assert!(first_dir.exists());
+
+        let _ =
+            remove_worktree_for_branch(&repo_root, &first_dir, "feature/foo", None, true).unwrap();
+        let _ = fs::remove_dir_all(&repo_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_ignored_entries_skips_symlinks_and_heavy_build_artifacts() {
+        let repo_root = init_temp_repo("p03-copyignored");
+        fs::write(
+            repo_root.join(".gitignore"),
+            ".env\nsecrets/\nnode_modules/\ntarget/\nsrc-tauri/target/\n.direnv/\ndist/\nlogs/\n.wt/\n",
+        )
+        .unwrap();
+        run_cmd(&repo_root, "git", &["add", ".gitignore"]);
+        run_cmd(&repo_root, "git", &["commit", "-m", "add gitignore"]);
+
+        fs::write(repo_root.join(".env"), "API_KEY=local\n").unwrap();
+        fs::create_dir_all(repo_root.join("secrets")).unwrap();
+        fs::write(repo_root.join("secrets/local.txt"), "ok\n").unwrap();
+        // Circular directory symlink inside ignored directory
+        std::os::unix::fs::symlink("..", repo_root.join("secrets/loop")).unwrap();
+        // File symlink pointing outside repo
+        std::os::unix::fs::symlink("/etc/hosts", repo_root.join("secrets/outside")).unwrap();
+
+        fs::create_dir_all(repo_root.join("node_modules/pkg")).unwrap();
+        fs::write(repo_root.join("node_modules/pkg/index.js"), "heavy").unwrap();
+        fs::create_dir_all(repo_root.join("src-tauri/target/debug")).unwrap();
+        fs::write(repo_root.join("src-tauri/target/debug/bin"), "heavy").unwrap();
+        fs::create_dir_all(repo_root.join(".direnv")).unwrap();
+        fs::write(repo_root.join(".direnv/cache"), "heavy").unwrap();
+
+        let basedir = repo_root.join(".wt");
+        let (worktree_dir, created) = ensure_worktree_created(
+            &repo_root,
+            "feature/copy-safe",
+            basedir.to_str().unwrap(),
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(created);
+        assert_eq!(
+            fs::read_to_string(worktree_dir.join(".env")).unwrap(),
+            "API_KEY=local\n"
+        );
+        assert_eq!(
+            fs::read_to_string(worktree_dir.join("secrets/local.txt")).unwrap(),
+            "ok\n"
+        );
+        assert!(fs::symlink_metadata(worktree_dir.join("secrets/loop")).is_err());
+        assert!(fs::symlink_metadata(worktree_dir.join("secrets/outside")).is_err());
+        assert!(!worktree_dir.join("node_modules").exists());
+        assert!(!worktree_dir.join("src-tauri/target").exists());
+        assert!(!worktree_dir.join(".direnv").exists());
+
+        let _ = remove_worktree(&repo_root, &worktree_dir, None, true);
+        let _ = fs::remove_dir_all(&repo_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_worktrees_normalizes_symlinked_basedir_and_opened_keys() {
+        let repo_root = init_temp_repo("p03-list-symlink");
+        let real_basedir = repo_root.join(".wt-real");
+        fs::create_dir_all(&real_basedir).unwrap();
+        let symlink_basedir = repo_root.join(".wt-link");
+        std::os::unix::fs::symlink(&real_basedir, &symlink_basedir).unwrap();
+
+        let (wt_dir, _) = ensure_worktree_created(
+            &repo_root,
+            "feature/sym-a",
+            symlink_basedir.to_str().unwrap(),
+            false,
+            None,
+        )
+        .unwrap();
+
+        let mut opened = HashSet::new();
+        opened.insert(wt_dir.to_string_lossy().to_string());
+        let listed = list_worktrees(&repo_root, &symlink_basedir, &opened).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].branch, "feature/sym-a");
+        assert!(listed[0].opened);
+
+        let _ = remove_worktree(&repo_root, &wt_dir, None, true);
+        let _ = fs::remove_dir_all(&repo_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_hooks_reject_outside_paths_and_script_rejects_bad_tokens() {
+        let root = std::env::temp_dir().join(format!("p03-hook-boundary-{}", now_millis()));
+        let outside = std::env::temp_dir().join(format!("p03-hook-outside-{}", now_millis()));
+        let inside = root.join(".wt/con-105");
+        fs::create_dir_all(&inside).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let err_abs =
+            ensure_claude_worktree_hooks(&outside, "CON-105", "MemberA", &root).unwrap_err();
+        assert!(err_abs.contains("outside managed repository"), "{err_abs}");
+        assert!(!outside.join(".claude").exists());
+
+        let traversal = root.join("..").join(outside.file_name().unwrap());
+        let err_rel =
+            ensure_claude_worktree_hooks(&traversal, "CON-105", "MemberA", &root).unwrap_err();
+        assert!(err_rel.contains("outside managed repository"), "{err_rel}");
+
+        let symlink_escape = root.join(".wt/escape");
+        std::os::unix::fs::symlink(&outside, &symlink_escape).unwrap();
+        let err_sym =
+            ensure_claude_worktree_hooks(&symlink_escape, "CON-105", "MemberA", &root).unwrap_err();
+        assert!(err_sym.contains("outside managed repository"), "{err_sym}");
+
+        let ok_res = ensure_claude_worktree_hooks(&inside, "CON-105", "MemberA", &root).unwrap();
+        let log_file = root.join("logs/codex/CON-105/claude-hooks.jsonl");
+
+        let bad_run = Command::new("sh")
+            .arg(&ok_res.hook_script_path)
+            .arg(&log_file)
+            .arg("CON-105\",\"injected\":1")
+            .arg("MemberA")
+            .arg("human_turn")
+            .arg("Stop")
+            .output()
+            .unwrap();
+        assert!(!bad_run.status.success());
+        assert!(!log_file.exists());
+
+        let good_run = Command::new("sh")
+            .arg(&ok_res.hook_script_path)
+            .arg(&log_file)
+            .arg("CON-105")
+            .arg("MemberA")
+            .arg("human_turn")
+            .arg("Stop")
+            .output()
+            .unwrap();
+        assert!(good_run.status.success());
+        let logged = fs::read_to_string(&log_file).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(logged.trim()).unwrap();
+        assert_eq!(parsed["task_id"], "CON-105");
+        assert_eq!(parsed["member"], "MemberA");
+        assert_eq!(parsed["hook_event"], "Stop");
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]
