@@ -1,12 +1,10 @@
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
-#[cfg(not(test))]
-use std::fs::{OpenOptions, create_dir_all};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
-    collections::{HashMap, HashSet},
-    fs::{self, File},
+    collections::{HashMap, HashSet, VecDeque},
+    fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::Command,
@@ -123,12 +121,69 @@ struct MonitoringManager {
     stop_requested: Arc<AtomicBool>,
 }
 
+const MAX_SEEN_EVENT_KEYS: usize = 10_000;
+const MONITORING_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+const RUNNER_MAX_READ_BYTES_PER_FILE: u64 = 4 * 1024 * 1024;
+const RUNNER_MAX_PENDING_LINE_BYTES: usize = 1024 * 1024;
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone)]
+struct BoundedDedupeSet {
+    cap: usize,
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl Default for BoundedDedupeSet {
+    fn default() -> Self {
+        Self::with_capacity(MAX_SEEN_EVENT_KEYS)
+    }
+}
+
+impl BoundedDedupeSet {
+    fn with_capacity(cap: usize) -> Self {
+        let cap = cap.max(1);
+        Self {
+            cap,
+            set: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.set.contains(key)
+    }
+
+    fn insert(&mut self, key: String) -> bool {
+        if self.set.contains(&key) {
+            return false;
+        }
+        while self.set.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.set.insert(key);
+        true
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.set.len()
+    }
+}
+
 #[derive(Default)]
 struct MonitoringState {
     task_states: HashMap<String, TaskLifecycleRecord>,
+    hook_states: HashMap<String, HookLifecycleEvent>,
     task_definitions: HashMap<String, TaskDefinitionRecord>,
-    seen_event_keys: HashSet<String>,
-    seen_linear_event_keys: HashSet<String>,
+    seen_event_keys: BoundedDedupeSet,
+    seen_linear_event_keys: BoundedDedupeSet,
 }
 
 #[derive(Debug, Clone)]
@@ -1351,16 +1406,55 @@ printf '{{"source":"{}","task_id":"%s","member":"%s","state":"%s","hook_event":"
     )
 }
 
+fn write_file_atomic(path: &Path, body: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("create parent failed for {}: {e}", path.display()))?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("tmp");
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut tmp_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        tmp_file.write_all(body)?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "write temp file failed for {}: {error}",
+            path.display()
+        ));
+    }
+
+    if let Err(error) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "atomic rename failed for {}: {error}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn write_file_if_changed(path: &Path, body: &[u8]) -> Result<(), String> {
     if let Ok(current) = fs::read(path) {
         if current == body {
             return Ok(());
         }
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create parent failed: {e}"))?;
-    }
-    fs::write(path, body).map_err(|e| format!("write failed for {}: {e}", path.display()))
+    write_file_atomic(path, body)
 }
 
 fn agent_settings_path(cockpit_root: &Path) -> PathBuf {
@@ -1456,8 +1550,8 @@ fn create_cockpit(
 ) -> Result<CockpitDocument, String> {
     let cockpit = normalize_cockpit_document(cockpit)?;
     let path = cockpit_file_path(cockpit_root, &cockpit.id);
-    if path.exists() {
-        return Err(format!("cockpit already exists: {}", cockpit.id));
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create cockpits dir failed: {e}"))?;
     }
     let body = serde_json::to_string_pretty(&cockpit)
         .map_err(|e| format!("serialize cockpit failed: {e}"))?;
@@ -1466,7 +1560,27 @@ fn create_cockpit(
     } else {
         format!("{body}\n").into_bytes()
     };
-    write_file_if_changed(&path, &body_with_newline)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                format!("cockpit already exists: {}", cockpit.id)
+            } else {
+                format!("create cockpit failed for {}: {error}", path.display())
+            }
+        })?;
+    if let Err(error) = file
+        .write_all(&body_with_newline)
+        .and_then(|()| file.sync_all())
+    {
+        let _ = fs::remove_file(&path);
+        return Err(format!(
+            "write cockpit failed for {}: {error}",
+            path.display()
+        ));
+    }
     Ok(cockpit)
 }
 
@@ -1758,59 +1872,70 @@ fn is_valid_registered_transition(
     }
 }
 
-#[cfg(not(test))]
+fn rotated_log_path(path: &Path) -> PathBuf {
+    let mut raw = path.as_os_str().to_os_string();
+    raw.push(".1");
+    PathBuf::from(raw)
+}
+
+fn append_jsonl_event_to_path(
+    path: &Path,
+    max_bytes: u64,
+    value: &serde_json::Value,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    if let Ok(metadata) = fs::metadata(path) {
+        if metadata.len() >= max_bytes {
+            let _ = fs::rename(path, rotated_log_path(path));
+        }
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(file, "{value}")
+}
+
+fn resolve_monitoring_log_path(file_name: &str) -> Option<PathBuf> {
+    if let Ok(custom_dir) = std::env::var("COCKPIT_MONITORING_LOG_DIR") {
+        let trimmed = custom_dir.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        return Some(PathBuf::from(trimmed).join(file_name));
+    }
+    if cfg!(test) {
+        return None;
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    Some(
+        resolve_cockpit_root_from_cwd(&cwd)
+            .join("logs/monitoring")
+            .join(file_name),
+    )
+}
+
+fn emit_monitoring_jsonl_log(tag: &str, file_name: &str, value: serde_json::Value) {
+    if !cfg!(test) {
+        eprintln!("[{tag}] {value}");
+    }
+    if let Some(path) = resolve_monitoring_log_path(file_name) {
+        let _ = append_jsonl_event_to_path(&path, MONITORING_LOG_MAX_BYTES, &value);
+    }
+}
+
 fn log_monitoring_event(value: serde_json::Value) {
-    eprintln!("[monitoring] {}", value);
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let path = resolve_cockpit_root_from_cwd(&cwd).join("logs/monitoring/lifecycle.jsonl");
-    if let Some(parent) = path.parent() {
-        if create_dir_all(parent).is_err() {
-            return;
-        }
-    }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(file, "{value}");
-    }
+    emit_monitoring_jsonl_log("monitoring", "lifecycle.jsonl", value);
 }
 
-#[cfg(test)]
-fn log_monitoring_event(_value: serde_json::Value) {}
-
-#[cfg(not(test))]
 fn log_monitoring_runner_event(value: serde_json::Value) {
-    eprintln!("[monitoring-runner] {}", value);
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let path = resolve_cockpit_root_from_cwd(&cwd).join("logs/monitoring/runner.jsonl");
-    if let Some(parent) = path.parent() {
-        if create_dir_all(parent).is_err() {
-            return;
-        }
-    }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(file, "{value}");
-    }
+    emit_monitoring_jsonl_log("monitoring-runner", "runner.jsonl", value);
 }
 
-#[cfg(test)]
-fn log_monitoring_runner_event(_value: serde_json::Value) {}
-
-#[cfg(not(test))]
 fn log_linear_message_event(value: serde_json::Value) {
-    eprintln!("[linear-messaging] {}", value);
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let path = resolve_cockpit_root_from_cwd(&cwd).join("logs/monitoring/linear-messaging.jsonl");
-    if let Some(parent) = path.parent() {
-        if create_dir_all(parent).is_err() {
-            return;
-        }
-    }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(file, "{value}");
-    }
+    emit_monitoring_jsonl_log("linear-messaging", "linear-messaging.jsonl", value);
 }
-
-#[cfg(test)]
-fn log_linear_message_event(_value: serde_json::Value) {}
 
 fn monitoring_member_fallback() -> String {
     std::env::var("COCKPIT_MONITORING_MEMBER").unwrap_or_else(|_| "MemberA".to_string())
@@ -1831,28 +1956,96 @@ fn normalize_lifecycle_state(value: &str) -> Option<TaskLifecycleState> {
     }
 }
 
+fn tokenize_report_words(text: &str) -> Vec<String> {
+    text.to_ascii_lowercase()
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'))
+        .filter(|token| !token.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn classify_leading_report_tokens(tokens: &[String]) -> Option<TaskLifecycleState> {
+    let first = tokens.first()?.as_str();
+    match first {
+        "blocked" | "failed" | "fail" | "error" => Some(TaskLifecycleState::Failed),
+        "in_review" | "in-review" | "in_progress" | "in-progress" => {
+            Some(TaskLifecycleState::InProgress)
+        }
+        "in" if matches!(
+            tokens.get(1).map(String::as_str),
+            Some("progress" | "review")
+        ) =>
+        {
+            Some(TaskLifecycleState::InProgress)
+        }
+        "done" | "completed" | "complete" => Some(TaskLifecycleState::Done),
+        "ack" | "acknowledged" => Some(TaskLifecycleState::Ack),
+        _ => None,
+    }
+}
+
 fn parse_state_from_leader_report(body: &str) -> Option<TaskLifecycleState> {
-    let normalized = body.to_ascii_lowercase();
-    if normalized.contains(" in_review")
-        || normalized.starts_with("in_review")
-        || normalized.contains(" in_progress")
-        || normalized.contains(" in progress")
-        || normalized.starts_with("in_progress")
-        || normalized.starts_with("in progress")
-    {
-        return Some(TaskLifecycleState::InProgress);
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    if normalized.contains(" done") || normalized.starts_with("done") {
-        return Some(TaskLifecycleState::Done);
+
+    // Strip optional leading CON-<id> token and check the explicit headline status first.
+    let remainder = if let Some((first, rest)) = trimmed.split_once(char::is_whitespace) {
+        let cleaned = first
+            .trim_matches(|c: char| matches!(c, ',' | '.' | ':' | ';' | '(' | ')' | '[' | ']'));
+        if cleaned.to_ascii_uppercase().starts_with("CON-") {
+            rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '-' | ','))
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    let headline = remainder
+        .split(['.', ';', '\n'])
+        .next()
+        .unwrap_or(remainder);
+    let headline_tokens = tokenize_report_words(headline);
+    if let Some(leading) = classify_leading_report_tokens(&headline_tokens) {
+        return Some(leading);
     }
-    if normalized.contains(" blocked")
-        || normalized.contains(" failed")
-        || normalized.contains(" fail")
-        || normalized.starts_with("failed")
+
+    // Fallback scan across full report tokens with failure-first precedence and strict word boundaries.
+    let tokens = tokenize_report_words(remainder);
+    if tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "blocked" | "failed" | "fail" | "error"))
     {
         return Some(TaskLifecycleState::Failed);
     }
-    if normalized.contains(" ack") || normalized.starts_with("ack ") {
+    for (idx, token) in tokens.iter().enumerate() {
+        if matches!(
+            token.as_str(),
+            "in_review" | "in-review" | "in_progress" | "in-progress"
+        ) {
+            return Some(TaskLifecycleState::InProgress);
+        }
+        if token == "in"
+            && matches!(
+                tokens.get(idx + 1).map(String::as_str),
+                Some("progress" | "review")
+            )
+        {
+            return Some(TaskLifecycleState::InProgress);
+        }
+    }
+    if tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "done" | "completed" | "complete"))
+    {
+        return Some(TaskLifecycleState::Done);
+    }
+    if tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "ack" | "acknowledged"))
+    {
         return Some(TaskLifecycleState::Ack);
     }
     None
@@ -2085,13 +2278,9 @@ fn read_runner_offsets(path: &Path) -> MonitoringRunnerOffsets {
 }
 
 fn write_runner_offsets(path: &Path, offsets: &MonitoringRunnerOffsets) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create runner offset parent failed: {e}"))?;
-    }
     let body = serde_json::to_vec_pretty(offsets)
         .map_err(|e| format!("serialize runner offsets failed: {e}"))?;
-    fs::write(path, body).map_err(|e| format!("write runner offsets failed: {e}"))
+    write_file_atomic(path, &body).map_err(|e| format!("write runner offsets failed: {e}"))
 }
 
 fn retry_delay_ms(attempt: u32) -> u64 {
@@ -2273,11 +2462,21 @@ impl MonitoringManager {
     }
 
     fn start_runner_if_needed(&self, app: &AppHandle) -> Result<(), String> {
+        if self.stop_requested.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let mut started = lock_unpoisoned(&self.runner_started);
         if *started {
             return Ok(());
         }
         *started = true;
+        if monitoring_ignore_logs_dir() {
+            log_monitoring_runner_event(serde_json::json!({
+                "event": "runner_disabled",
+                "reason": "COCKPIT_MONITORING_IGNORE_LOGS_DIR=true",
+            }));
+            return Ok(());
+        }
         let manager = self.clone();
         let app = app.clone();
         thread::spawn(move || {
@@ -2286,15 +2485,26 @@ impl MonitoringManager {
         Ok(())
     }
 
+    fn sleep_unless_stopped(&self, total_ms: u64) -> bool {
+        let step_ms = 100_u64;
+        let mut elapsed = 0_u64;
+        while elapsed < total_ms {
+            if self.stop_requested.load(Ordering::Relaxed) {
+                return false;
+            }
+            let slice = (total_ms - elapsed).min(step_ms);
+            thread::sleep(Duration::from_millis(slice));
+            elapsed = elapsed.saturating_add(slice);
+        }
+        !self.stop_requested.load(Ordering::Relaxed)
+    }
+
     fn run_runner_loop(&self, app: AppHandle) {
         if monitoring_ignore_logs_dir() {
             log_monitoring_runner_event(serde_json::json!({
                 "event": "runner_disabled",
                 "reason": "COCKPIT_MONITORING_IGNORE_LOGS_DIR=true",
             }));
-            while !self.stop_requested.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(1000));
-            }
             return;
         }
 
@@ -2336,11 +2546,15 @@ impl MonitoringManager {
                         "delay_ms": delay_ms,
                         "error": error,
                     }));
-                    thread::sleep(Duration::from_millis(delay_ms));
+                    if !self.sleep_unless_stopped(delay_ms) {
+                        break;
+                    }
                     continue;
                 }
             }
-            thread::sleep(Duration::from_millis(1000));
+            if !self.sleep_unless_stopped(1000) {
+                break;
+            }
         }
     }
 
@@ -2351,15 +2565,56 @@ impl MonitoringManager {
         offsets_path: &Path,
         cursor: &mut MonitoringRunnerCursor,
     ) -> Result<usize, String> {
+        self.run_runner_cycle_with_emit(
+            input_dir,
+            offsets_path,
+            cursor,
+            |lifecycle| {
+                let _ = app.emit("monitoring-lifecycle", lifecycle);
+            },
+            |hook| {
+                let _ = app.emit("monitoring-hook", hook);
+            },
+        )
+    }
+
+    fn run_runner_cycle_with_emit(
+        &self,
+        input_dir: &Path,
+        offsets_path: &Path,
+        cursor: &mut MonitoringRunnerCursor,
+        mut emit_lifecycle: impl FnMut(&LifecycleIngestResponse),
+        mut emit_hook: impl FnMut(&HookLifecycleEvent),
+    ) -> Result<usize, String> {
         let mut files = Vec::new();
         collect_codex_log_files(input_dir, &mut files);
         files.sort();
 
+        let existing_keys: HashSet<String> = files
+            .iter()
+            .map(|file| file.to_string_lossy().to_string())
+            .collect();
+        cursor.offsets.retain(|key, _| existing_keys.contains(key));
+        cursor.pending.retain(|key, _| existing_keys.contains(key));
+
         let mut processed_events = 0_usize;
         for file in files {
             let key = file.to_string_lossy().to_string();
-            let metadata = fs::metadata(&file)
-                .map_err(|e| format!("metadata failed for {}: {e}", file.display()))?;
+            let metadata = match fs::metadata(&file) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    cursor.offsets.remove(&key);
+                    cursor.pending.remove(&key);
+                    log_monitoring_runner_event(serde_json::json!({
+                        "event": "runner_file_missing",
+                        "file": key,
+                    }));
+                    continue;
+                }
+                Err(error) => {
+                    return Err(format!("metadata failed for {}: {error}", file.display()));
+                }
+            };
 
             // Ignore pre-existing file contents on first sight to avoid replaying large historical logs.
             if !cursor.offsets.contains_key(&key) {
@@ -2383,19 +2638,35 @@ impl MonitoringManager {
                 }));
             }
 
-            let mut file_handle = File::open(&file)
-                .map_err(|e| format!("open failed for {}: {e}", file.display()))?;
+            let mut file_handle = match File::open(&file) {
+                Ok(handle) => handle,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    cursor.offsets.remove(&key);
+                    cursor.pending.remove(&key);
+                    log_monitoring_runner_event(serde_json::json!({
+                        "event": "runner_file_missing",
+                        "file": key,
+                    }));
+                    continue;
+                }
+                Err(error) => {
+                    return Err(format!("open failed for {}: {error}", file.display()));
+                }
+            };
             file_handle
                 .seek(SeekFrom::Start(previous_offset))
                 .map_err(|e| format!("seek failed for {}: {e}", file.display()))?;
 
             let mut bytes = Vec::new();
             file_handle
+                .take(RUNNER_MAX_READ_BYTES_PER_FILE)
                 .read_to_end(&mut bytes)
                 .map_err(|e| format!("read failed for {}: {e}", file.display()))?;
 
             let next_offset = previous_offset.saturating_add(bytes.len() as u64);
             let mut buffer = cursor.pending.remove(&key).unwrap_or_default();
+            let pending_len = buffer.len();
+            let buffer_base_offset = previous_offset.saturating_sub(pending_len as u64);
             buffer.extend(bytes);
 
             let mut start = 0_usize;
@@ -2403,44 +2674,62 @@ impl MonitoringManager {
                 if *byte != b'\n' {
                     continue;
                 }
-                let line = std::str::from_utf8(&buffer[start..idx])
-                    .map_err(|e| format!("invalid utf8 line for {}: {e}", file.display()))?;
-                let line_offset = previous_offset + idx as u64;
-                if let Some(event) = build_runner_event(&file, line_offset, line)? {
+                let raw_slice = &buffer[start..idx];
+                let line_offset = buffer_base_offset + start as u64;
+                start = idx + 1;
+
+                let Ok(raw_line) = std::str::from_utf8(raw_slice) else {
+                    log_monitoring_runner_event(serde_json::json!({
+                        "event": "runner_line_skipped",
+                        "reason": "invalid_utf8",
+                        "file": key,
+                        "offset": line_offset,
+                    }));
+                    continue;
+                };
+                let line = raw_line.trim_end_matches('\r');
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let parsed_event = match build_runner_event(&file, line_offset, line) {
+                    Ok(event) => event,
+                    Err(error) => {
+                        log_monitoring_runner_event(serde_json::json!({
+                            "event": "runner_line_skipped",
+                            "reason": "parse_error",
+                            "file": key,
+                            "offset": line_offset,
+                            "error": error,
+                        }));
+                        continue;
+                    }
+                };
+                if let Some(event) = parsed_event {
                     let now = now_millis();
-                    let source = event
-                        .request
-                        .source
-                        .clone()
-                        .unwrap_or_else(|| "backend".to_string());
-                    let message_id = event.request.message_id.clone();
-                    let hook_event = event.hook_event.clone();
-                    let response = {
+                    let (response, hook_payload) = {
                         let mut state = lock_unpoisoned(&self.state);
-                        state.ingest(event.request, now)
+                        state.ingest_runner_event(event, now)
                     };
-                    let _ = app.emit("monitoring-lifecycle", &response);
-                    if let Some(hook_event) = hook_event {
-                        let payload = HookLifecycleEvent {
-                            task_id: response.task_id.clone(),
-                            member: response.member.clone(),
-                            hook_event: hook_event.kind,
-                            current_state: response.current_state,
-                            source: source.clone(),
-                            event_key: response.event_key.clone(),
-                            updated_at_ms: response.updated_at_ms,
-                            message_id: message_id.clone(),
-                            raw_hook_event: hook_event.raw_hook_event,
-                        };
-                        let _ = app.emit("monitoring-hook", &payload);
+                    emit_lifecycle(&response);
+                    if let Some(hook_payload) = hook_payload {
+                        emit_hook(&hook_payload);
                     }
                     processed_events = processed_events.saturating_add(1);
                 }
-                start = idx + 1;
             }
 
             if start < buffer.len() {
-                cursor.pending.insert(key.clone(), buffer[start..].to_vec());
+                let remaining = &buffer[start..];
+                if remaining.len() <= RUNNER_MAX_PENDING_LINE_BYTES {
+                    cursor.pending.insert(key.clone(), remaining.to_vec());
+                } else {
+                    log_monitoring_runner_event(serde_json::json!({
+                        "event": "runner_line_skipped",
+                        "reason": "pending_line_too_long",
+                        "file": key,
+                        "bytes": remaining.len(),
+                    }));
+                }
             }
             cursor.offsets.insert(key, next_offset);
         }
@@ -2576,8 +2865,21 @@ impl MonitoringState {
         })
     }
 
-    fn ingest(&mut self, req: LifecycleIngestRequest, now: u64) -> LifecycleIngestResponse {
+    fn ingest(&mut self, mut req: LifecycleIngestRequest, now: u64) -> LifecycleIngestResponse {
+        req.task_id = req.task_id.trim().to_string();
+        req.member = req.member.trim().to_string();
         let event_key = req.event_key();
+        if req.task_id.is_empty() || req.member.is_empty() {
+            return LifecycleIngestResponse {
+                decision: LifecycleDecision::Stale,
+                task_id: req.task_id,
+                member: req.member,
+                current_state: req.state,
+                event_key,
+                updated_at_ms: now,
+            };
+        }
+
         let key = lifecycle_key(&req.task_id, &req.member);
         self.task_definitions
             .entry(key.clone())
@@ -2665,6 +2967,49 @@ impl MonitoringState {
         }
     }
 
+    fn ingest_runner_event(
+        &mut self,
+        mut event: MonitoringRunnerEvent,
+        now: u64,
+    ) -> (LifecycleIngestResponse, Option<HookLifecycleEvent>) {
+        event.request.task_id = event.request.task_id.trim().to_string();
+        event.request.member = event.request.member.trim().to_string();
+        let source = event
+            .request
+            .source
+            .clone()
+            .unwrap_or_else(|| "backend".to_string());
+        let message_id = event.request.message_id.clone();
+        let hook_event = event.hook_event.take();
+        let event_key = event.request.event_key();
+        let already_seen = self.seen_event_keys.contains(&event_key);
+        let valid_identity = !event.request.task_id.is_empty() && !event.request.member.is_empty();
+
+        let response = self.ingest(event.request, now);
+        if !valid_identity || already_seen {
+            return (response, None);
+        }
+
+        let hook_payload = hook_event.map(|hook_env| {
+            let payload = HookLifecycleEvent {
+                task_id: response.task_id.clone(),
+                member: response.member.clone(),
+                hook_event: hook_env.kind,
+                current_state: response.current_state,
+                source,
+                event_key: response.event_key.clone(),
+                updated_at_ms: now,
+                message_id,
+                raw_hook_event: hook_env.raw_hook_event,
+            };
+            let key = lifecycle_key(&response.task_id, &response.member);
+            self.hook_states.insert(key, payload.clone());
+            payload
+        });
+
+        (response, hook_payload)
+    }
+
     fn get_state(&self, task_id: &str, member: &str) -> Option<LifecycleStateResponse> {
         let key = lifecycle_key(task_id, member);
         self.task_states
@@ -2677,6 +3022,12 @@ impl MonitoringState {
                 updated_at_ms: record.updated_at_ms,
                 history_len: record.history_len,
             })
+    }
+
+    #[cfg(test)]
+    fn get_hook_state(&self, task_id: &str, member: &str) -> Option<HookLifecycleEvent> {
+        let key = lifecycle_key(task_id, member);
+        self.hook_states.get(&key).cloned()
     }
 }
 
@@ -3226,6 +3577,7 @@ fn monitoring_ingest_lifecycle_event(
     manager: State<'_, MonitoringManager>,
     req: LifecycleIngestRequest,
 ) -> Result<LifecycleIngestResponse, String> {
+    validate_monitoring_identity(&req.task_id, &req.member)?;
     let mut state = lock_unpoisoned(&manager.state);
     let response = state.ingest(req, now_millis());
     let _ = app.emit("monitoring-lifecycle", &response);
@@ -3363,7 +3715,57 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::{fs, fs::File, io::Write, process::Command};
+
+    static TEST_TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let seq = TEST_TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "agent-cockpit-test-{prefix}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn uncreated(prefix: &str) -> Self {
+            let seq = TEST_TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "agent-cockpit-test-{prefix}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            Self { path }
+        }
+    }
+
+    impl std::ops::Deref for TempDirGuard {
+        type Target = Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for TempDirGuard {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
 
     #[test]
     fn pty_rejects_empty_dimensions() {
@@ -3899,8 +4301,7 @@ mod tests {
 
     #[test]
     fn runner_offsets_roundtrip() {
-        let root = std::env::temp_dir().join(format!("con90-offsets-{}", now_millis()));
-        fs::create_dir_all(&root).unwrap();
+        let root = TempDirGuard::new("con90-offsets");
         let path = root.join("logs/monitoring/runner-offsets.json");
         let mut files = HashMap::new();
         files.insert("/tmp/a.jsonl".to_string(), 123_u64);
@@ -3917,7 +4318,7 @@ mod tests {
 
     #[test]
     fn runner_collects_codex_jsonl_files() {
-        let root = std::env::temp_dir().join(format!("con90-collect-{}", now_millis()));
+        let root = TempDirGuard::new("con90-collect");
         let target = root.join("a/logs/codex/CON-90");
         fs::create_dir_all(&target).unwrap();
         let file = target.join("20260307-000001.jsonl");
@@ -3953,17 +4354,14 @@ mod tests {
 
     #[test]
     fn agent_settings_defaults_when_file_missing() {
-        let root =
-            std::env::temp_dir().join(format!("con29-agent-settings-missing-{}", now_millis()));
+        let root = TempDirGuard::uncreated("con29-agent-settings-missing");
         let loaded = read_agent_settings(&root).unwrap();
         assert_eq!(loaded, AgentSettingsDocument::default());
     }
 
     #[test]
     fn agent_settings_roundtrip_toml_persistence() {
-        let root =
-            std::env::temp_dir().join(format!("con29-agent-settings-roundtrip-{}", now_millis()));
-        fs::create_dir_all(&root).unwrap();
+        let root = TempDirGuard::new("con29-agent-settings-roundtrip");
         let saved = write_agent_settings(&root, sample_agent_settings()).unwrap();
         let loaded = read_agent_settings(&root).unwrap();
         assert_eq!(loaded, saved);
@@ -3972,8 +4370,7 @@ mod tests {
 
     #[test]
     fn agent_settings_rejects_duplicate_ids() {
-        let root = std::env::temp_dir().join(format!("con29-agent-settings-dup-{}", now_millis()));
-        fs::create_dir_all(&root).unwrap();
+        let root = TempDirGuard::new("con29-agent-settings-dup");
         let mut settings = sample_agent_settings();
         settings.agents[1].id = "leader".to_string();
         let err = write_agent_settings(&root, settings).unwrap_err();
@@ -3982,9 +4379,7 @@ mod tests {
 
     #[test]
     fn agent_settings_rejects_blank_fields() {
-        let root =
-            std::env::temp_dir().join(format!("con29-agent-settings-invalid-{}", now_millis()));
-        fs::create_dir_all(&root).unwrap();
+        let root = TempDirGuard::new("con29-agent-settings-invalid");
         let mut settings = sample_agent_settings();
         settings.agents[0].command = " ".to_string();
         settings.agents[1].tool_restrictions.push("  ".to_string());
@@ -3994,8 +4389,7 @@ mod tests {
 
     #[test]
     fn agent_settings_read_reports_parse_error_for_invalid_toml() {
-        let root =
-            std::env::temp_dir().join(format!("con29-agent-settings-parse-{}", now_millis()));
+        let root = TempDirGuard::new("con29-agent-settings-parse");
         let settings_path = agent_settings_path(&root);
         fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
         fs::write(&settings_path, "version = \n[[agents]]\nid = [").unwrap();
@@ -4015,15 +4409,14 @@ mod tests {
 
     #[test]
     fn cockpit_list_defaults_when_dir_missing() {
-        let root = std::env::temp_dir().join(format!("con103-cockpits-missing-{}", now_millis()));
+        let root = TempDirGuard::uncreated("con103-cockpits-missing");
         let listed = list_cockpits(&root).unwrap();
         assert!(listed.is_empty());
     }
 
     #[test]
     fn cockpit_create_persists_and_list_sorts() {
-        let root = std::env::temp_dir().join(format!("con103-cockpits-roundtrip-{}", now_millis()));
-        fs::create_dir_all(&root).unwrap();
+        let root = TempDirGuard::new("con103-cockpits-roundtrip");
         let first = create_cockpit(
             &root,
             CockpitDocument {
@@ -4052,8 +4445,7 @@ mod tests {
 
     #[test]
     fn cockpit_create_rejects_invalid_and_duplicate_inputs() {
-        let root = std::env::temp_dir().join(format!("con103-cockpits-invalid-{}", now_millis()));
-        fs::create_dir_all(&root).unwrap();
+        let root = TempDirGuard::new("con103-cockpits-invalid");
 
         let err = create_cockpit(
             &root,
@@ -4072,8 +4464,7 @@ mod tests {
 
     #[test]
     fn cockpit_delete_removes_file_and_is_idempotent() {
-        let root = std::env::temp_dir().join(format!("con103-cockpits-delete-{}", now_millis()));
-        fs::create_dir_all(&root).unwrap();
+        let root = TempDirGuard::new("con103-cockpits-delete");
         let cockpit = create_cockpit(&root, sample_cockpit()).unwrap();
         assert!(cockpit_file_path(&root, &cockpit.id).exists());
 
@@ -4181,9 +4572,8 @@ mod tests {
         );
     }
 
-    fn init_temp_repo(prefix: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("{prefix}-{}", now_millis()));
-        fs::create_dir_all(&root).unwrap();
+    fn init_temp_repo(prefix: &str) -> TempDirGuard {
+        let root = TempDirGuard::new(prefix);
         run_cmd(&root, "git", &["init"]);
         run_cmd(&root, "git", &["config", "user.email", "test@example.com"]);
         run_cmd(&root, "git", &["config", "user.name", "tester"]);
@@ -4382,11 +4772,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn worktree_hooks_reject_outside_paths_and_script_rejects_bad_tokens() {
-        let root = std::env::temp_dir().join(format!("p03-hook-boundary-{}", now_millis()));
-        let outside = std::env::temp_dir().join(format!("p03-hook-outside-{}", now_millis()));
+        let root = TempDirGuard::new("p03-hook-boundary");
+        let outside = TempDirGuard::new("p03-hook-outside");
         let inside = root.join(".wt/con-105");
         fs::create_dir_all(&inside).unwrap();
-        fs::create_dir_all(&outside).unwrap();
 
         let err_abs =
             ensure_claude_worktree_hooks(&outside, "CON-105", "MemberA", &root).unwrap_err();
@@ -4434,9 +4823,6 @@ mod tests {
         assert_eq!(parsed["task_id"], "CON-105");
         assert_eq!(parsed["member"], "MemberA");
         assert_eq!(parsed["hook_event"], "Stop");
-
-        let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]
@@ -4543,7 +4929,7 @@ mod tests {
 
     #[test]
     fn worktree_hooks_write_project_local_settings_only() {
-        let root = std::env::temp_dir().join(format!("con76-worktree-{}", now_millis()));
+        let root = TempDirGuard::new("con76-worktree");
         let worktree = root.join(".wt/con-76");
         fs::create_dir_all(&worktree).unwrap();
 
@@ -4565,7 +4951,7 @@ mod tests {
 
     #[test]
     fn worktree_hooks_preserve_existing_non_cockpit_hooks() {
-        let root = std::env::temp_dir().join(format!("con76-settings-{}", now_millis()));
+        let root = TempDirGuard::new("con76-settings");
         let worktree = root.join(".wt/con-76-existing");
         fs::create_dir_all(worktree.join(".claude")).unwrap();
         let settings_path = worktree.join(".claude/settings.json");
@@ -4720,5 +5106,378 @@ mod tests {
         let event = build_runner_event(path, 32, line).expect("parse should succeed");
 
         assert!(event.is_none());
+    }
+
+    #[test]
+    fn hook_activity_state_updates_bidirectionally_on_stop_after_pre_tool_use() {
+        let mut monitoring = MonitoringState::default();
+        let path = Path::new("/tmp/logs/codex/CON-76/claude-hooks.jsonl");
+
+        let pre_tool = build_runner_event(
+            path,
+            0,
+            r#"{"source":"claude_hook","task_id":"CON-76","member":"MemberA","state":"tool_running","hook_event":"PreToolUse"}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let (first_lifecycle, first_hook) = monitoring.ingest_runner_event(pre_tool, 100);
+        assert_eq!(first_lifecycle.decision, LifecycleDecision::Applied);
+        assert_eq!(
+            first_lifecycle.current_state,
+            TaskLifecycleState::InProgress
+        );
+        assert_eq!(
+            first_hook.as_ref().map(|h| h.hook_event),
+            Some(HookLifecycleEventKind::ToolRunning)
+        );
+
+        let stop_event = build_runner_event(
+            path,
+            120,
+            r#"{"source":"claude_hook","task_id":"CON-76","member":"MemberA","state":"human_turn","hook_event":"Stop"}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let (second_lifecycle, second_hook) =
+            monitoring.ingest_runner_event(stop_event.clone(), 250);
+        // Task progress remains InProgress monotonically, while live hook activity updates to InputWait.
+        assert_eq!(
+            second_lifecycle.current_state,
+            TaskLifecycleState::InProgress
+        );
+        let second_hook = second_hook.expect("Stop hook event must not be dropped as stale");
+        assert_eq!(second_hook.hook_event, HookLifecycleEventKind::InputWait);
+        assert_eq!(second_hook.updated_at_ms, 250);
+        assert_eq!(
+            monitoring
+                .get_hook_state("CON-76", "MemberA")
+                .map(|h| (h.hook_event, h.updated_at_ms)),
+            Some((HookLifecycleEventKind::InputWait, 250))
+        );
+
+        // Duplicate replay does not re-emit hook event.
+        let (dup_lifecycle, dup_hook) = monitoring.ingest_runner_event(stop_event, 300);
+        assert_eq!(dup_lifecycle.decision, LifecycleDecision::Duplicate);
+        assert!(dup_hook.is_none());
+    }
+
+    #[test]
+    fn leader_report_parser_respects_word_boundaries_and_failure_precedence() {
+        assert_eq!(
+            parse_state_from_leader_report("CON-90 blocked. step 1 done, step 2 failed"),
+            Some(TaskLifecycleState::Failed)
+        );
+        assert_eq!(
+            parse_state_from_leader_report("blocked. step 1 done, step 2 failed"),
+            Some(TaskLifecycleState::Failed)
+        );
+        assert_eq!(
+            parse_state_from_leader_report("step 1 done, step 2 failed"),
+            Some(TaskLifecycleState::Failed)
+        );
+        assert_eq!(
+            parse_state_from_leader_report("CON-90 done. fixed error handling for failed tasks"),
+            Some(TaskLifecycleState::Done)
+        );
+        assert_eq!(
+            parse_state_from_leader_report("CON-90 in progress. updating parser"),
+            Some(TaskLifecycleState::InProgress)
+        );
+        assert_eq!(
+            parse_state_from_leader_report("CON-90 ack. starting implementation"),
+            Some(TaskLifecycleState::Ack)
+        );
+        assert_eq!(parse_state_from_leader_report("CON-90 task undone"), None);
+    }
+
+    #[test]
+    fn ingest_trims_task_id_and_member_and_rejects_blank() {
+        let mut monitoring = MonitoringState::default();
+        let blank = monitoring.ingest(
+            request("   ", "MemberA", TaskLifecycleState::Sent, "evt-blank"),
+            10,
+        );
+        assert_eq!(blank.decision, LifecycleDecision::Stale);
+        assert!(monitoring.task_states.is_empty());
+
+        let res = monitoring.ingest(
+            request(
+                "  CON-99 ",
+                " MemberA  ",
+                TaskLifecycleState::Sent,
+                "evt-trim",
+            ),
+            20,
+        );
+        assert_eq!(res.decision, LifecycleDecision::Applied);
+        assert_eq!(res.task_id, "CON-99");
+        assert_eq!(res.member, "MemberA");
+        assert!(monitoring.get_state("CON-99", "MemberA").is_some());
+    }
+
+    #[test]
+    fn bounded_dedupe_set_evicts_oldest_entries_at_capacity() {
+        let mut cache = BoundedDedupeSet::with_capacity(3);
+        assert!(cache.insert("k1".to_string()));
+        assert!(cache.insert("k2".to_string()));
+        assert!(cache.insert("k3".to_string()));
+        assert!(!cache.insert("k2".to_string()));
+        assert_eq!(cache.len(), 3);
+
+        assert!(cache.insert("k4".to_string()));
+        assert_eq!(cache.len(), 3);
+        assert!(!cache.contains("k1"));
+        assert!(cache.contains("k2"));
+        assert!(cache.contains("k3"));
+        assert!(cache.contains("k4"));
+    }
+
+    #[test]
+    fn append_jsonl_event_to_path_rotates_when_exceeding_max_bytes() {
+        let dir = TempDirGuard::new("p04-log-rotate");
+        let log_path = dir.join("runner.jsonl");
+        let rotated_path = dir.join("runner.jsonl.1");
+
+        append_jsonl_event_to_path(
+            &log_path,
+            48,
+            &serde_json::json!({"event":"first","padding":"012345678901234567890123456789"}),
+        )
+        .unwrap();
+        assert!(log_path.exists());
+        assert!(!rotated_path.exists());
+
+        append_jsonl_event_to_path(&log_path, 48, &serde_json::json!({"event":"second"})).unwrap();
+        assert!(rotated_path.exists());
+        let rotated_text = fs::read_to_string(&rotated_path).unwrap();
+        let current_text = fs::read_to_string(&log_path).unwrap();
+        assert!(rotated_text.contains("\"first\""));
+        assert!(current_text.contains("\"second\""));
+        assert!(!current_text.contains("\"first\""));
+    }
+
+    #[test]
+    fn run_runner_cycle_seeds_recovers_from_poison_pill_tracks_split_lines_and_prunes_deleted() {
+        let root = TempDirGuard::new("p04-runner-cycle");
+        let input_dir = root.join("logs/codex");
+        let task_a_dir = input_dir.join("CON-201");
+        let task_b_dir = input_dir.join("CON-202");
+        fs::create_dir_all(&task_a_dir).unwrap();
+        fs::create_dir_all(&task_b_dir).unwrap();
+        let offsets_path = root.join("logs/monitoring/runner-offsets.json");
+
+        let file_a = task_a_dir.join("session.jsonl");
+        let file_b = task_b_dir.join("session.jsonl");
+        // Pre-existing historical Done line must be seeded and ignored on first sight.
+        fs::write(
+            &file_a,
+            r#"{"task_id":"CON-201","member":"MemberA","state":"done"}"#.to_string() + "\n",
+        )
+        .unwrap();
+        let seeded_len = fs::metadata(&file_a).unwrap().len();
+        fs::write(&file_b, "").unwrap();
+
+        let manager = MonitoringManager::default();
+        let mut cursor = MonitoringRunnerCursor::default();
+        let mut lifecycles = Vec::new();
+        let mut hooks = Vec::new();
+
+        // Cycle 1: seed both files
+        let c1 = manager
+            .run_runner_cycle_with_emit(
+                &input_dir,
+                &offsets_path,
+                &mut cursor,
+                |e| lifecycles.push((e.task_id.clone(), e.current_state, e.event_key.clone())),
+                |h| hooks.push((h.task_id.clone(), h.hook_event)),
+            )
+            .unwrap();
+        assert_eq!(c1, 0);
+        assert!(lifecycles.is_empty());
+
+        // Cycle 2: append broken JSON + invalid UTF-8 + first half of a split CRLF line to file_a,
+        // and a valid event to file_b (proving poison pill in file_a does not block file_b).
+        let split_line_part1 =
+            b"{\"source\":\"claude_hook\",\"task_id\":\"CON-201\",\"member\":\"MemberA\",";
+        let split_line_part2 = b"\"state\":\"tool_running\",\"hook_event\":\"PreToolUse\"}\r\n";
+        let broken_prefix = b"{malformed_json\n\xff\xfe\n";
+        {
+            let mut f = OpenOptions::new().append(true).open(&file_a).unwrap();
+            f.write_all(broken_prefix).unwrap();
+            f.write_all(split_line_part1).unwrap();
+        }
+        {
+            let mut f = OpenOptions::new().append(true).open(&file_b).unwrap();
+            writeln!(
+                f,
+                r#"{{"task_id":"CON-202","member":"MemberB","state":"ack"}}"#
+            )
+            .unwrap();
+        }
+
+        let c2 = manager
+            .run_runner_cycle_with_emit(
+                &input_dir,
+                &offsets_path,
+                &mut cursor,
+                |e| lifecycles.push((e.task_id.clone(), e.current_state, e.event_key.clone())),
+                |h| hooks.push((h.task_id.clone(), h.hook_event)),
+            )
+            .unwrap();
+        assert_eq!(c2, 1);
+        assert_eq!(lifecycles.len(), 1);
+        assert_eq!(lifecycles[0].0, "CON-202");
+        assert_eq!(lifecycles[0].1, TaskLifecycleState::Ack);
+
+        // Cycle 3: flush part 2 of the split line in file_a and verify exact line-start offset!
+        {
+            let mut f = OpenOptions::new().append(true).open(&file_a).unwrap();
+            f.write_all(split_line_part2).unwrap();
+        }
+        let expected_split_offset = seeded_len + broken_prefix.len() as u64;
+        let c3 = manager
+            .run_runner_cycle_with_emit(
+                &input_dir,
+                &offsets_path,
+                &mut cursor,
+                |e| lifecycles.push((e.task_id.clone(), e.current_state, e.event_key.clone())),
+                |h| hooks.push((h.task_id.clone(), h.hook_event)),
+            )
+            .unwrap();
+        assert_eq!(c3, 1);
+        assert_eq!(lifecycles.len(), 2);
+        assert_eq!(lifecycles[1].0, "CON-201");
+        assert_eq!(lifecycles[1].1, TaskLifecycleState::InProgress);
+        assert_eq!(
+            lifecycles[1].2,
+            format!("{}:{expected_split_offset}", file_a.to_string_lossy())
+        );
+        assert_eq!(
+            hooks,
+            vec![("CON-201".to_string(), HookLifecycleEventKind::ToolRunning)]
+        );
+
+        // Cycle 4: truncate file_a and write Stop hook; remove file_b and verify offset pruning!
+        fs::write(
+            &file_a,
+            r#"{"source":"claude_hook","task_id":"CON-201","member":"MemberA","state":"human_turn","hook_event":"Stop"}"#.to_string()
+                + "\n",
+        )
+        .unwrap();
+        let file_b_key = file_b.to_string_lossy().to_string();
+        assert!(cursor.offsets.contains_key(&file_b_key));
+        fs::remove_file(&file_b).unwrap();
+
+        let c4 = manager
+            .run_runner_cycle_with_emit(
+                &input_dir,
+                &offsets_path,
+                &mut cursor,
+                |e| lifecycles.push((e.task_id.clone(), e.current_state, e.event_key.clone())),
+                |h| hooks.push((h.task_id.clone(), h.hook_event)),
+            )
+            .unwrap();
+        assert_eq!(c4, 1);
+        assert!(!cursor.offsets.contains_key(&file_b_key));
+        assert_eq!(
+            hooks.last(),
+            Some(&("CON-201".to_string(), HookLifecycleEventKind::InputWait))
+        );
+    }
+
+    fn arb_lifecycle_state() -> impl Strategy<Value = TaskLifecycleState> {
+        prop_oneof![
+            Just(TaskLifecycleState::Sent),
+            Just(TaskLifecycleState::Ack),
+            Just(TaskLifecycleState::InProgress),
+            Just(TaskLifecycleState::Done),
+            Just(TaskLifecycleState::Failed),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn prop_utf8_stream_decoder_roundtrips_arbitrary_chunk_splits(
+            text in ".*",
+            chunk_sizes in prop::collection::vec(1_usize..32, 1..32),
+        ) {
+            let bytes = text.as_bytes();
+            let mut pending = Vec::new();
+            let mut decoded = String::new();
+            let mut offset = 0_usize;
+            let mut step = 0_usize;
+            while offset < bytes.len() {
+                let len = chunk_sizes[step % chunk_sizes.len()].min(bytes.len() - offset);
+                decoded.push_str(&decode_utf8_stream_chunk(
+                    &mut pending,
+                    &bytes[offset..offset + len],
+                    false,
+                ));
+                offset += len;
+                step += 1;
+            }
+            decoded.push_str(&decode_utf8_stream_chunk(&mut pending, &[], true));
+            prop_assert_eq!(decoded, text);
+        }
+
+        #[test]
+        fn prop_lifecycle_state_machine_monotonic_terminal_and_idempotent(
+            events in prop::collection::vec((arb_lifecycle_state(), 0_u8..8, 1_u64..10_000), 1..40),
+        ) {
+            let mut monitoring = MonitoringState::default();
+            let mut prev_rank: Option<u8> = None;
+            let mut locked_terminal: Option<TaskLifecycleState> = None;
+
+            for (state, key_id, ts) in events {
+                let dedupe_key = format!("evt-{key_id}");
+                let before = monitoring.get_state("CON-PBT", "MemberA");
+                let res = monitoring.ingest(
+                    request("CON-PBT", "MemberA", state, &dedupe_key),
+                    ts,
+                );
+                let after = monitoring
+                    .get_state("CON-PBT", "MemberA")
+                    .expect("state must exist after non-empty ingest");
+
+                if let Some(prev) = prev_rank {
+                    prop_assert!(after.state.rank() >= prev);
+                }
+                if let Some(term) = locked_terminal {
+                    prop_assert_eq!(after.state, term);
+                }
+                if res.decision == LifecycleDecision::Duplicate {
+                    if let Some(before) = before {
+                        prop_assert_eq!(after.state, before.state);
+                        prop_assert_eq!(after.history_len, before.history_len);
+                        prop_assert_eq!(after.updated_at_ms, before.updated_at_ms);
+                    }
+                }
+                prev_rank = Some(after.state.rank());
+                if after.state.is_terminal() {
+                    locked_terminal = Some(after.state);
+                }
+            }
+        }
+
+        #[test]
+        fn prop_parsers_and_shell_quote_never_panic(raw in ".*") {
+            let _ = parse_git_worktree_list_porcelain(&raw);
+            let _ = parse_state_from_leader_report(&raw);
+            let _ = build_runner_event(Path::new("/tmp/logs/codex/CON-1/a.jsonl"), 0, &raw);
+            let _ = normalize_linear_comment(
+                LinearCommentEnvelope {
+                    issue_id: raw.clone(),
+                    comment_id: None,
+                    body: raw.clone(),
+                    target_member: None,
+                    source: None,
+                },
+                "webhook",
+            );
+            let quoted = shell_quote(&raw);
+            prop_assert!(quoted.starts_with("'") && quoted.ends_with("'"));
+        }
     }
 }

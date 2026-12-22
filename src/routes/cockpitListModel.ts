@@ -1,5 +1,7 @@
 import { type CockpitDocument } from "../cockpitApi";
 
+let cockpitSequence = 0;
+
 function timestampToken(now: Date): string {
   const year = now.getFullYear();
   const month = String(now.getMonth() + 1).padStart(2, "0");
@@ -7,11 +9,21 @@ function timestampToken(now: Date): string {
   const hour = String(now.getHours()).padStart(2, "0");
   const minute = String(now.getMinutes()).padStart(2, "0");
   const second = String(now.getSeconds()).padStart(2, "0");
-  return `${year}${month}${day}${hour}${minute}${second}`;
+  const millisecond = String(now.getMilliseconds()).padStart(3, "0");
+  return `${year}${month}${day}${hour}${minute}${second}${millisecond}`;
+}
+
+function nextUniqueSuffix(): string {
+  cockpitSequence = (cockpitSequence + 1) % 1_679_616;
+  const seqPart = cockpitSequence.toString(36).padStart(4, "0");
+  const randPart = Math.floor(Math.random() * 1_679_616)
+    .toString(36)
+    .padStart(4, "0");
+  return `${seqPart}${randPart}`;
 }
 
 export function buildNewCockpitDocument(now = new Date()): CockpitDocument {
-  const id = `cockpit-${timestampToken(now)}`;
+  const id = `cockpit-${timestampToken(now)}-${nextUniqueSuffix()}`;
   return {
     id,
     title: `Cockpit ${now.toLocaleString()}`,
