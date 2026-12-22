@@ -6,7 +6,7 @@ export type PtyCreateRequest = {
   cols: number;
   rows: number;
   cwd?: string;
-  task_id?: string;
+  taskId?: string;
   member?: string;
 };
 

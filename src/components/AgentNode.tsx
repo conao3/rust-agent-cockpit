@@ -148,7 +148,7 @@ function EmbeddedTerminal({
           cols: terminal.cols,
           rows: terminal.rows,
           cwd,
-          task_id: taskId,
+          taskId,
           member,
         });
         if (disposed) {

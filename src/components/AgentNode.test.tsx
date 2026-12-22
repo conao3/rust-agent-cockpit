@@ -40,12 +40,13 @@ vi.mock("xterm", () => ({
   },
 }));
 
-function openNode() {
+function openNode(overrides: Partial<AgentNodeData> = {}) {
   const data = {
     label: "Fixture agent",
     role: "member",
     status: "idle",
     expanded: true,
+    ...overrides,
   } satisfies AgentNodeData;
 
   return render(
@@ -160,5 +161,30 @@ describe("agent terminal", () => {
     );
     expect(mocks.unlisten).toHaveBeenCalledOnce();
     expect(mocks.invoke).toHaveBeenCalledOnce();
+  });
+
+  it("forwards camelCase taskId, member, and cwd in pty_create payload", async () => {
+    mocks.invoke.mockImplementation((command) =>
+      command === "pty_create"
+        ? Promise.resolve({ id: "routed-pty" })
+        : Promise.resolve(),
+    );
+    const node = openNode({
+      cwd: ".wt/con-101",
+      taskId: "CON-101",
+      member: "MemberA",
+    });
+
+    await screen.findByText("Terminal attached");
+    expect(mocks.invoke).toHaveBeenCalledWith("pty_create", {
+      req: {
+        cols: 80,
+        rows: 24,
+        cwd: ".wt/con-101",
+        taskId: "CON-101",
+        member: "MemberA",
+      },
+    });
+    node.unmount();
   });
 });

@@ -1,7 +1,7 @@
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 #[cfg(not(test))]
-use std::fs::{create_dir_all, OpenOptions};
+use std::fs::{OpenOptions, create_dir_all};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
@@ -11,15 +11,19 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 #[cfg(desktop)]
 use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 const COCKPIT_HOOK_SCRIPT_RELATIVE_PATH: &str = ".claude/hooks/cockpit-monitor.sh";
 const COCKPIT_CLAUDE_SETTINGS_RELATIVE_PATH: &str = ".claude/settings.json";
@@ -81,11 +85,11 @@ fn greet(name: &str) -> String {
     format!("Hello, {}! You've been greeted from Rust!", name)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PtyManager {
-    next_id: AtomicU64,
-    sessions: Mutex<HashMap<String, PtySession>>,
-    routes: Mutex<HashMap<String, String>>,
+    next_id: Arc<AtomicU64>,
+    sessions: Arc<Mutex<HashMap<String, PtySession>>>,
+    routes: Arc<Mutex<HashMap<String, String>>>,
 }
 
 struct PtySession {
@@ -116,6 +120,7 @@ struct WorktreeSession {
 struct MonitoringManager {
     state: Arc<Mutex<MonitoringState>>,
     runner_started: Arc<Mutex<bool>>,
+    stop_requested: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -386,6 +391,7 @@ struct PtyCreateRequest {
     command: Option<String>,
     args: Option<Vec<String>>,
     cwd: Option<String>,
+    #[serde(alias = "task_id")]
     task_id: Option<String>,
     member: Option<String>,
 }
@@ -599,6 +605,12 @@ struct WorktreeListItem {
 struct PtyOutputEvent {
     id: String,
     data: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PtyExitEvent {
+    id: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1894,24 +1906,114 @@ fn monitoring_ignore_logs_dir() -> bool {
 }
 
 impl PtyManager {
-    fn remove_linear_route(
-        &self,
-        issue_id: &str,
-        member: &str,
-        pty_id: &str,
-    ) -> Result<(), String> {
+    fn remove_linear_route(&self, issue_id: &str, member: &str, pty_id: &str) {
         let route_key = linear_route_key(issue_id, member);
-        let mut routes = self
-            .routes
-            .lock()
-            .map_err(|_| "failed to lock pty routes".to_string())?;
+        let mut routes = lock_unpoisoned(&self.routes);
         if routes
             .get(&route_key)
             .is_some_and(|registered| registered == pty_id)
         {
             routes.remove(&route_key);
         }
-        Ok(())
+    }
+
+    fn create_session(
+        &self,
+        req: PtyCreateRequest,
+        size: PtySize,
+        route: Option<String>,
+        make_emit: impl FnOnce(String) -> Box<dyn Fn(String) -> bool + Send + 'static>,
+        make_on_exit: impl FnOnce(String) -> Box<dyn FnOnce() + Send + 'static>,
+    ) -> Result<String, String> {
+        let (session, reader) = prepare_pty_session(req, size)?;
+        let closed = Arc::clone(&session.closed);
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed).to_string();
+
+        {
+            let mut sessions = lock_unpoisoned(&self.sessions);
+            sessions.insert(id.clone(), session);
+        }
+        if let Some(route_key) = &route {
+            let mut routes = lock_unpoisoned(&self.routes);
+            routes.insert(route_key.clone(), id.clone());
+        }
+
+        let emit = make_emit(id.clone());
+        let user_on_exit = make_on_exit(id.clone());
+        let manager = self.clone();
+        let exit_id = id.clone();
+        if let Err(error) = start_pty_reader_thread(reader, closed, emit, move || {
+            manager.reap_exited_session(&exit_id);
+            user_on_exit();
+        }) {
+            let removed = {
+                let mut sessions = lock_unpoisoned(&self.sessions);
+                sessions.remove(&id)
+            };
+            if let Some(route_key) = &route {
+                let mut routes = lock_unpoisoned(&self.routes);
+                if routes
+                    .get(route_key)
+                    .is_some_and(|registered| registered == &id)
+                {
+                    routes.remove(route_key);
+                }
+            }
+            if let Some(mut session) = removed {
+                return Err(match session.stop() {
+                    Err(cleanup) => format!("start output reader failed: {error}; {cleanup}"),
+                    Ok(()) => format!("start output reader failed: {error}"),
+                });
+            }
+            return Err(format!("start output reader failed: {error}"));
+        }
+
+        Ok(id)
+    }
+
+    fn close_session(&self, id: &str) -> Result<(), String> {
+        let session = {
+            let mut sessions = lock_unpoisoned(&self.sessions);
+            sessions.remove(id)
+        };
+        let Some(mut session) = session else {
+            return Ok(());
+        };
+        if let (Some(task_id), Some(member)) =
+            (session.task_id.as_deref(), session.member.as_deref())
+        {
+            self.remove_linear_route(task_id, member, id);
+        }
+        session.stop()
+    }
+
+    fn reap_exited_session(&self, id: &str) {
+        let session = {
+            let mut sessions = lock_unpoisoned(&self.sessions);
+            sessions.remove(id)
+        };
+        if let Some(mut session) = session {
+            if let (Some(task_id), Some(member)) =
+                (session.task_id.as_deref(), session.member.as_deref())
+            {
+                self.remove_linear_route(task_id, member, id);
+            }
+            let _ = session.stop();
+        }
+    }
+
+    fn shutdown_all(&self) {
+        {
+            let mut routes = lock_unpoisoned(&self.routes);
+            routes.clear();
+        }
+        let drained: Vec<PtySession> = {
+            let mut sessions = lock_unpoisoned(&self.sessions);
+            sessions.drain().map(|(_, session)| session).collect()
+        };
+        for mut session in drained {
+            let _ = session.stop();
+        }
     }
 
     fn route_linear_message(
@@ -1920,20 +2022,14 @@ impl PtyManager {
     ) -> Result<Option<String>, String> {
         let route_key = linear_route_key(&msg.issue_id, &msg.target_member);
         let pty_id = {
-            let routes = self
-                .routes
-                .lock()
-                .map_err(|_| "failed to lock pty routes".to_string())?;
+            let routes = lock_unpoisoned(&self.routes);
             routes.get(&route_key).cloned()
         };
         let Some(pty_id) = pty_id else {
             return Ok(None);
         };
 
-        let mut sessions = self
-            .sessions
-            .lock()
-            .map_err(|_| "failed to lock sessions".to_string())?;
+        let mut sessions = lock_unpoisoned(&self.sessions);
         let session = sessions
             .get_mut(&pty_id)
             .ok_or_else(|| format!("pty not found for route: {}", route_key))?;
@@ -1955,11 +2051,12 @@ impl PtyManager {
 }
 
 impl MonitoringManager {
+    fn request_stop(&self) {
+        self.stop_requested.store(true, Ordering::Relaxed);
+    }
+
     fn start_runner_if_needed(&self, app: &AppHandle) -> Result<(), String> {
-        let mut started = self
-            .runner_started
-            .lock()
-            .map_err(|_| "failed to lock runner started state".to_string())?;
+        let mut started = lock_unpoisoned(&self.runner_started);
         if *started {
             return Ok(());
         }
@@ -1978,9 +2075,10 @@ impl MonitoringManager {
                 "event": "runner_disabled",
                 "reason": "COCKPIT_MONITORING_IGNORE_LOGS_DIR=true",
             }));
-            loop {
+            while !self.stop_requested.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(1000));
             }
+            return;
         }
 
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -2000,7 +2098,7 @@ impl MonitoringManager {
         }));
 
         let mut attempt: u32 = 0;
-        loop {
+        while !self.stop_requested.load(Ordering::Relaxed) {
             match self.run_runner_cycle(&app, &input_dir, &offsets_path, &mut cursor) {
                 Ok(processed) => {
                     if attempt > 0 {
@@ -2101,10 +2199,7 @@ impl MonitoringManager {
                     let message_id = event.request.message_id.clone();
                     let hook_event = event.hook_event.clone();
                     let response = {
-                        let mut state = self
-                            .state
-                            .lock()
-                            .map_err(|_| "failed to lock monitoring state".to_string())?;
+                        let mut state = lock_unpoisoned(&self.state);
                         state.ingest(event.request, now)
                     };
                     let _ = app.emit("monitoring-lifecycle", &response);
@@ -2377,10 +2472,7 @@ fn ingest_linear_comment(
     let message = normalize_linear_comment(comment, fallback_source).map_err(|e| e.to_string())?;
 
     {
-        let mut state = monitoring_manager
-            .state
-            .lock()
-            .map_err(|_| "failed to lock monitoring state".to_string())?;
+        let mut state = lock_unpoisoned(&monitoring_manager.state);
         if state.seen_linear_event_keys.contains(&message.event_key) {
             let response = LinearMessageIngestResponse {
                 decision: LinearMessageDecision::Duplicate,
@@ -2493,22 +2585,73 @@ fn cockpit_delete(req: CockpitDeleteRequest) -> Result<CockpitDeleteResponse, St
 
 impl PtySession {
     fn stop(&mut self) -> Result<(), String> {
+        self.closed.store(true, Ordering::Relaxed);
         if self
             .child
             .try_wait()
             .map_err(|e| format!("check child status failed: {e}"))?
             .is_none()
         {
-            self.child
-                .kill()
-                .map_err(|e| format!("stop child failed: {e}"))?;
+            if let Err(kill_err) = self.child.kill() {
+                if self
+                    .child
+                    .try_wait()
+                    .map_err(|e| format!("check child status after kill failed: {e}"))?
+                    .is_none()
+                {
+                    return Err(format!("stop child failed: {kill_err}"));
+                }
+                return Ok(());
+            }
             self.child
                 .wait()
                 .map_err(|e| format!("reap child failed: {e}"))?;
         }
-        self.closed.store(true, Ordering::Relaxed);
         Ok(())
     }
+}
+
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+fn decode_utf8_stream_chunk(pending: &mut Vec<u8>, incoming: &[u8], flush: bool) -> String {
+    pending.extend_from_slice(incoming);
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(valid) => {
+                out.push_str(valid);
+                pending.clear();
+                break;
+            }
+            Err(error) => {
+                let valid_up_to = error.valid_up_to();
+                if valid_up_to > 0 {
+                    if let Ok(valid_prefix) = std::str::from_utf8(&pending[..valid_up_to]) {
+                        out.push_str(valid_prefix);
+                    }
+                    pending.drain(..valid_up_to);
+                }
+                match error.error_len() {
+                    Some(invalid_len) => {
+                        out.push(char::REPLACEMENT_CHARACTER);
+                        pending.drain(..invalid_len);
+                    }
+                    None => {
+                        if flush && !pending.is_empty() {
+                            out.push_str(&String::from_utf8_lossy(pending));
+                            pending.clear();
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 #[tauri::command]
@@ -2529,45 +2672,39 @@ fn pty_create(
     } else {
         None
     };
-    let mut sessions = manager
-        .sessions
-        .lock()
-        .map_err(|_| "failed to lock sessions".to_string())?;
-    let mut routes = if route.is_some() {
-        Some(
-            manager
-                .routes
-                .lock()
-                .map_err(|_| "failed to lock pty routes".to_string())?,
-        )
-    } else {
-        None
-    };
 
-    let id = manager.next_id.fetch_add(1, Ordering::Relaxed).to_string();
-    let event_id = id.clone();
-    let session = spawn_pty_session(req, size, move |data| {
-        app.emit(
-            "pty-output",
-            PtyOutputEvent {
-                id: event_id.clone(),
-                data,
-            },
-        )
-        .is_ok()
-    })?;
-    sessions.insert(id.clone(), session);
-    if let (Some(routes), Some(route)) = (&mut routes, route) {
-        routes.insert(route, id.clone());
-    }
+    let app_for_output = app.clone();
+    let app_for_exit = app;
+    let id = manager.create_session(
+        req,
+        size,
+        route,
+        move |event_id| {
+            Box::new(move |data| {
+                app_for_output
+                    .emit(
+                        "pty-output",
+                        PtyOutputEvent {
+                            id: event_id.clone(),
+                            data,
+                        },
+                    )
+                    .is_ok()
+            })
+        },
+        move |exit_id| {
+            Box::new(move || {
+                let _ = app_for_exit.emit("pty-exit", PtyExitEvent { id: exit_id });
+            })
+        },
+    )?;
     Ok(PtyCreateResponse { id })
 }
 
-fn spawn_pty_session(
+fn prepare_pty_session(
     req: PtyCreateRequest,
     size: PtySize,
-    emit: impl Fn(String) -> bool + Send + 'static,
-) -> Result<PtySession, String> {
+) -> Result<(PtySession, Box<dyn Read + Send>), String> {
     let pty_system = native_pty_system();
     let pair = pty_system
         .openpty(size)
@@ -2584,7 +2721,7 @@ fn spawn_pty_session(
         command_builder.cwd(cwd);
     }
 
-    let mut reader = pair
+    let reader = pair
         .master
         .try_clone_reader()
         .map_err(|e| format!("reader clone failed: {e}"))?;
@@ -2598,7 +2735,7 @@ fn spawn_pty_session(
         .map_err(|e| format!("spawn failed: {e}"))?;
     drop(pair.slave);
 
-    let mut session = PtySession {
+    let session = PtySession {
         master: pair.master,
         writer,
         child,
@@ -2606,16 +2743,26 @@ fn spawn_pty_session(
         task_id: req.task_id,
         member: req.member,
     };
-    let closed = Arc::clone(&session.closed);
-    if let Err(error) = thread::Builder::new()
+    Ok((session, reader))
+}
+
+fn start_pty_reader_thread(
+    mut reader: Box<dyn Read + Send>,
+    closed: Arc<AtomicBool>,
+    emit: impl Fn(String) -> bool + Send + 'static,
+    on_exit: impl FnOnce() + Send + 'static,
+) -> Result<(), std::io::Error> {
+    thread::Builder::new()
         .name("pty-output".into())
         .spawn(move || {
-            let mut buffer = [0; 8192];
+            let mut buffer = [0_u8; 8192];
+            let mut pending = Vec::with_capacity(4);
             loop {
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(n) if !closed.load(Ordering::Relaxed) => {
-                        if !emit(String::from_utf8_lossy(&buffer[..n]).into_owned()) {
+                        let decoded = decode_utf8_stream_chunk(&mut pending, &buffer[..n], false);
+                        if !decoded.is_empty() && !emit(decoded) {
                             break;
                         }
                     }
@@ -2623,23 +2770,37 @@ fn spawn_pty_session(
                     _ => break,
                 }
             }
+            if !pending.is_empty() && !closed.load(Ordering::Relaxed) {
+                let tail = decode_utf8_stream_chunk(&mut pending, &[], true);
+                if !tail.is_empty() {
+                    let _ = emit(tail);
+                }
+            }
+            on_exit();
         })
-    {
+        .map(|_| ())
+}
+
+#[cfg(test)]
+fn spawn_pty_session(
+    req: PtyCreateRequest,
+    size: PtySize,
+    emit: impl Fn(String) -> bool + Send + 'static,
+) -> Result<PtySession, String> {
+    let (mut session, reader) = prepare_pty_session(req, size)?;
+    let closed = Arc::clone(&session.closed);
+    if let Err(error) = start_pty_reader_thread(reader, closed, emit, || {}) {
         return Err(match session.stop() {
             Err(cleanup) => format!("start output reader failed: {error}; {cleanup}"),
             Ok(()) => format!("start output reader failed: {error}"),
         });
     }
-
     Ok(session)
 }
 
 #[tauri::command]
 fn pty_write(manager: State<'_, PtyManager>, req: PtyWriteRequest) -> Result<(), String> {
-    let mut sessions = manager
-        .sessions
-        .lock()
-        .map_err(|_| "failed to lock sessions".to_string())?;
+    let mut sessions = lock_unpoisoned(&manager.sessions);
     let session = sessions
         .get_mut(&req.id)
         .ok_or_else(|| format!("pty not found: {}", req.id))?;
@@ -2657,10 +2818,7 @@ fn pty_write(manager: State<'_, PtyManager>, req: PtyWriteRequest) -> Result<(),
 
 #[tauri::command]
 fn pty_resize(manager: State<'_, PtyManager>, req: PtyResizeRequest) -> Result<(), String> {
-    let mut sessions = manager
-        .sessions
-        .lock()
-        .map_err(|_| "failed to lock sessions".to_string())?;
+    let mut sessions = lock_unpoisoned(&manager.sessions);
     let session = sessions
         .get_mut(&req.id)
         .ok_or_else(|| format!("pty not found: {}", req.id))?;
@@ -2674,24 +2832,7 @@ fn pty_resize(manager: State<'_, PtyManager>, req: PtyResizeRequest) -> Result<(
 
 #[tauri::command]
 fn pty_close(manager: State<'_, PtyManager>, req: PtyCloseRequest) -> Result<(), String> {
-    let session = {
-        let mut sessions = manager
-            .sessions
-            .lock()
-            .map_err(|_| "failed to lock sessions".to_string())?;
-        if let Some(session) = sessions.get_mut(&req.id) {
-            session.stop()?;
-        }
-        sessions.remove(&req.id)
-    };
-
-    let Some(session) = session else {
-        return Ok(());
-    };
-    if let (Some(task_id), Some(member)) = (session.task_id.as_deref(), session.member.as_deref()) {
-        manager.remove_linear_route(task_id, member, &req.id)?;
-    }
-    Ok(())
+    manager.close_session(&req.id)
 }
 
 #[tauri::command]
@@ -2738,10 +2879,7 @@ fn worktree_open(
     )?;
     let key = worktree_dir.to_string_lossy().to_string();
     let title = branch.clone();
-    let mut sessions = manager
-        .sessions
-        .lock()
-        .map_err(|_| "failed to lock worktree sessions".to_string())?;
+    let mut sessions = lock_unpoisoned(&manager.sessions);
     sessions.insert(
         key.clone(),
         WorktreeSession {
@@ -2777,10 +2915,7 @@ fn worktree_close(
     let worktree_dir = resolve_worktree_dir(&req.basedir, &branch)?;
     let key = worktree_dir.to_string_lossy().to_string();
     let session = {
-        let mut sessions = manager
-            .sessions
-            .lock()
-            .map_err(|_| "failed to lock worktree sessions".to_string())?;
+        let mut sessions = lock_unpoisoned(&manager.sessions);
         sessions.remove(&key)
     };
     let title = session
@@ -2833,10 +2968,7 @@ fn worktree_list(
 ) -> Result<Vec<WorktreeListItem>, String> {
     let repo_root = ensure_git_root()?;
     let basedir = resolve_basedir(&req.basedir)?;
-    let opened_sessions = manager
-        .sessions
-        .lock()
-        .map_err(|_| "failed to lock worktree sessions".to_string())?
+    let opened_sessions = lock_unpoisoned(&manager.sessions)
         .keys()
         .cloned()
         .collect::<HashSet<_>>();
@@ -2864,10 +2996,7 @@ fn monitoring_ingest_lifecycle_event(
     manager: State<'_, MonitoringManager>,
     req: LifecycleIngestRequest,
 ) -> Result<LifecycleIngestResponse, String> {
-    let mut state = manager
-        .state
-        .lock()
-        .map_err(|_| "failed to lock monitoring state".to_string())?;
+    let mut state = lock_unpoisoned(&manager.state);
     let response = state.ingest(req, now_millis());
     let _ = app.emit("monitoring-lifecycle", &response);
     Ok(response)
@@ -2878,10 +3007,7 @@ fn monitoring_get_lifecycle_state(
     manager: State<'_, MonitoringManager>,
     req: LifecycleStateQueryRequest,
 ) -> Result<Option<LifecycleStateResponse>, String> {
-    let state = manager
-        .state
-        .lock()
-        .map_err(|_| "failed to lock monitoring state".to_string())?;
+    let state = lock_unpoisoned(&manager.state);
     Ok(state.get_state(&req.task_id, &req.member))
 }
 
@@ -2890,10 +3016,7 @@ fn task_register_definition(
     manager: State<'_, MonitoringManager>,
     req: TaskRegistrationRequest,
 ) -> Result<TaskLifecycleSnapshot, String> {
-    let mut state = manager
-        .state
-        .lock()
-        .map_err(|_| "failed to lock monitoring state".to_string())?;
+    let mut state = lock_unpoisoned(&manager.state);
     state.register_definition(req)
 }
 
@@ -2902,10 +3025,7 @@ fn task_transition_lifecycle(
     manager: State<'_, MonitoringManager>,
     req: TaskLifecycleTransitionRequest,
 ) -> Result<TaskLifecycleSnapshot, String> {
-    let mut state = manager
-        .state
-        .lock()
-        .map_err(|_| "failed to lock monitoring state".to_string())?;
+    let mut state = lock_unpoisoned(&manager.state);
     state.transition_registered(req, now_millis())
 }
 
@@ -2914,10 +3034,7 @@ fn task_get_lifecycle(
     manager: State<'_, MonitoringManager>,
     req: TaskLifecycleLookupRequest,
 ) -> Result<TaskLifecycleSnapshot, String> {
-    let state = manager
-        .state
-        .lock()
-        .map_err(|_| "failed to lock monitoring state".to_string())?;
+    let state = lock_unpoisoned(&manager.state);
     state.get_registered_lifecycle(req)
 }
 
@@ -2951,7 +3068,7 @@ fn linear_ingest_poll_comments(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let monitoring_manager = MonitoringManager::default();
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .on_menu_event(|app, event| {
             if !cfg!(debug_assertions) {
                 return;
@@ -3002,8 +3119,15 @@ pub fn run() {
             linear_ingest_webhook_comment,
             linear_ingest_poll_comments
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| {
+        if matches!(event, RunEvent::Exit) {
+            app_handle.state::<MonitoringManager>().request_stop();
+            app_handle.state::<PtyManager>().shutdown_all();
+        }
+    });
 }
 
 #[cfg(test)]
@@ -3051,6 +3175,211 @@ mod tests {
         assert!(output.contains("cockpit fixture"), "{output:?}");
         assert!(session.child.try_wait().unwrap().is_some());
         assert!(session.stop().is_ok());
+    }
+
+    #[test]
+    fn pty_create_request_deserializes_camel_case_and_snake_case_alias() {
+        let camel: PtyCreateRequest = serde_json::from_str(
+            r#"{"cols":120,"rows":36,"cwd":"/tmp/wt","taskId":"CON-101","member":"MemberA"}"#,
+        )
+        .expect("camelCase taskId should deserialize");
+        assert_eq!(camel.cols, 120);
+        assert_eq!(camel.rows, 36);
+        assert_eq!(camel.cwd.as_deref(), Some("/tmp/wt"));
+        assert_eq!(camel.task_id.as_deref(), Some("CON-101"));
+        assert_eq!(camel.member.as_deref(), Some("MemberA"));
+
+        let snake: PtyCreateRequest =
+            serde_json::from_str(r#"{"cols":80,"rows":24,"task_id":"CON-102","member":"MemberB"}"#)
+                .expect("snake_case task_id alias should deserialize");
+        assert_eq!(snake.task_id.as_deref(), Some("CON-102"));
+        assert_eq!(snake.member.as_deref(), Some("MemberB"));
+    }
+
+    #[test]
+    fn utf8_stream_decoder_preserves_multibyte_chars_across_boundaries() {
+        let text = "日本語テスト🦀🚀罫線─│┌┐完了";
+        let bytes = text.as_bytes();
+
+        let mut pending = Vec::new();
+        let mut by_single_byte = String::new();
+        for &b in bytes {
+            by_single_byte.push_str(&decode_utf8_stream_chunk(&mut pending, &[b], false));
+        }
+        by_single_byte.push_str(&decode_utf8_stream_chunk(&mut pending, &[], true));
+        assert_eq!(by_single_byte, text);
+        assert!(!by_single_byte.contains(char::REPLACEMENT_CHARACTER));
+
+        // 3-byte character split across an 8192-byte read boundary (byte 8191)
+        let mut boundary_payload = vec![b'a'; 8191];
+        boundary_payload.extend_from_slice("あ🦀終".as_bytes());
+        let mut boundary_pending = Vec::new();
+        let first =
+            decode_utf8_stream_chunk(&mut boundary_pending, &boundary_payload[..8192], false);
+        let second =
+            decode_utf8_stream_chunk(&mut boundary_pending, &boundary_payload[8192..], true);
+        let combined = format!("{first}{second}");
+        assert_eq!(combined.len(), 8191 + "あ🦀終".len());
+        assert!(combined.ends_with("あ🦀終"));
+        assert!(!combined.contains(char::REPLACEMENT_CHARACTER));
+
+        // Genuine invalid byte followed by valid UTF-8
+        let mut bad_pending = Vec::new();
+        let mut malformed = vec![0xff_u8];
+        malformed.extend_from_slice("ok".as_bytes());
+        let recovered = decode_utf8_stream_chunk(&mut bad_pending, &malformed, true);
+        assert_eq!(recovered, format!("{}ok", char::REPLACEMENT_CHARACTER));
+    }
+
+    #[derive(Debug, Clone)]
+    struct FailingStopChild;
+
+    impl portable_pty::ChildKiller for FailingStopChild {
+        fn kill(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("simulated kill failure"))
+        }
+
+        fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+            Box::new(self.clone())
+        }
+    }
+
+    impl portable_pty::Child for FailingStopChild {
+        fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+            Ok(None)
+        }
+
+        fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+            Err(std::io::Error::other("simulated wait failure"))
+        }
+
+        fn process_id(&self) -> Option<u32> {
+            None
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_close_removes_session_and_route_even_when_stop_fails() {
+        let manager = PtyManager::default();
+        let size = make_pty_size(80, 24).unwrap();
+        let pair = native_pty_system().openpty(size).unwrap();
+        let writer = pair.master.take_writer().unwrap();
+        drop(pair.slave);
+
+        let id = "failing-1".to_string();
+        let route_key = linear_route_key("CON-50", "MemberA");
+        lock_unpoisoned(&manager.sessions).insert(
+            id.clone(),
+            PtySession {
+                master: pair.master,
+                writer,
+                child: Box::new(FailingStopChild),
+                closed: Arc::new(AtomicBool::new(false)),
+                task_id: Some("CON-50".to_string()),
+                member: Some("MemberA".to_string()),
+            },
+        );
+        lock_unpoisoned(&manager.routes).insert(route_key.clone(), id.clone());
+
+        let result = manager.close_session(&id);
+        assert!(result.is_err());
+        assert!(!lock_unpoisoned(&manager.sessions).contains_key(&id));
+        assert!(!lock_unpoisoned(&manager.routes).contains_key(&route_key));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_manager_reaps_spontaneous_exit_and_clears_route() {
+        let manager = PtyManager::default();
+        let size = make_pty_size(80, 24).unwrap();
+        let route_key = linear_route_key("CON-51", "MemberA");
+        let (exit_tx, exit_rx) = std::sync::mpsc::channel();
+
+        let id = manager
+            .create_session(
+                PtyCreateRequest {
+                    cols: 80,
+                    rows: 24,
+                    command: Some("sh".into()),
+                    args: Some(vec!["-c".into(), "printf 'bye\n'".into()]),
+                    cwd: None,
+                    task_id: Some("CON-51".into()),
+                    member: Some("MemberA".into()),
+                },
+                size,
+                Some(route_key.clone()),
+                |_| Box::new(|_| true),
+                move |exited_id| {
+                    Box::new(move || {
+                        let _ = exit_tx.send(exited_id);
+                    })
+                },
+            )
+            .unwrap();
+
+        let exited_id = exit_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader thread should emit exit notification");
+        assert_eq!(exited_id, id);
+        assert!(!lock_unpoisoned(&manager.sessions).contains_key(&id));
+        assert!(!lock_unpoisoned(&manager.routes).contains_key(&route_key));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_manager_shutdown_all_stops_active_sessions_and_clears_routes() {
+        let manager = PtyManager::default();
+        let size = make_pty_size(80, 24).unwrap();
+        let route_key = linear_route_key("CON-52", "MemberB");
+        let (exit_tx, exit_rx) = std::sync::mpsc::channel();
+
+        let id = manager
+            .create_session(
+                PtyCreateRequest {
+                    cols: 80,
+                    rows: 24,
+                    command: Some("sh".into()),
+                    args: Some(vec!["-c".into(), "sleep 30".into()]),
+                    cwd: None,
+                    task_id: Some("CON-52".into()),
+                    member: Some("MemberB".into()),
+                },
+                size,
+                Some(route_key.clone()),
+                |_| Box::new(|_| true),
+                move |exited_id| {
+                    Box::new(move || {
+                        let _ = exit_tx.send(exited_id);
+                    })
+                },
+            )
+            .unwrap();
+
+        assert!(lock_unpoisoned(&manager.sessions).contains_key(&id));
+        assert!(lock_unpoisoned(&manager.routes).contains_key(&route_key));
+
+        manager.shutdown_all();
+        assert!(lock_unpoisoned(&manager.sessions).is_empty());
+        assert!(lock_unpoisoned(&manager.routes).is_empty());
+        let exited_id = exit_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("shutdown_all should terminate child and trigger exit");
+        assert_eq!(exited_id, id);
+    }
+
+    #[test]
+    fn lock_unpoisoned_recovers_poisoned_mutex() {
+        let mutex = Arc::new(Mutex::new(vec![1_u32, 2]));
+        let poisoned_ref = Arc::clone(&mutex);
+        let _ = std::panic::catch_unwind(move || {
+            let mut guard = poisoned_ref.lock().unwrap();
+            guard.push(3);
+            panic!("simulated thread panic");
+        });
+        assert!(mutex.is_poisoned());
+        let guard = lock_unpoisoned(&mutex);
+        assert_eq!(*guard, vec![1, 2, 3]);
     }
 
     fn request(
@@ -3586,11 +3915,13 @@ mod tests {
                 event.hook_event.as_ref().map(|value| value.kind),
                 Some(expected_hook)
             );
-            assert!(event
-                .hook_event
-                .as_ref()
-                .and_then(|value| value.raw_hook_event.as_deref())
-                .is_some());
+            assert!(
+                event
+                    .hook_event
+                    .as_ref()
+                    .and_then(|value| value.raw_hook_event.as_deref())
+                    .is_some()
+            );
         }
     }
 
@@ -3728,12 +4059,16 @@ mod tests {
         opened.insert(a_dir.to_string_lossy().to_string());
         let entries = list_worktrees(&repo_root, &basedir, &opened).unwrap();
         assert_eq!(entries.len(), 2);
-        assert!(entries
-            .iter()
-            .any(|entry| entry.branch == "feature/con-71-a" && entry.opened));
-        assert!(entries
-            .iter()
-            .any(|entry| entry.branch == "feature/con-71-b" && !entry.opened));
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.branch == "feature/con-71-a" && entry.opened)
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.branch == "feature/con-71-b" && !entry.opened)
+        );
     }
 
     #[test]
