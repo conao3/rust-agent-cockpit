@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   agentSettingsGet,
   agentSettingsSave,
@@ -7,10 +7,45 @@ import {
   type AgentSettingsDocument,
 } from "../agentSettingsApi";
 
+type EditableAgentRow = {
+  rowKey: string;
+  id: string;
+  name: string;
+  command: string;
+  systemPrompt: string | null;
+  toolRestrictionsRaw: string;
+};
+
+type EditableAgentField =
+  "id" | "name" | "command" | "systemPrompt" | "toolRestrictionsRaw";
+
 const emptyDocument: AgentSettingsDocument = {
   version: 1,
   agents: [],
 };
+
+function parseToolRestrictions(raw: string): string[] {
+  return raw
+    .split(/[\n,]/)
+    .map((tool) => tool.trim())
+    .filter((tool) => tool.length > 0);
+}
+
+function toNormalizedDocument(
+  version: number,
+  rows: EditableAgentRow[],
+): AgentSettingsDocument {
+  return {
+    version: Number.isFinite(version) && version > 0 ? Math.floor(version) : 1,
+    agents: rows.map((row) => ({
+      id: row.id.trim(),
+      name: row.name.trim(),
+      command: row.command.trim(),
+      systemPrompt: row.systemPrompt?.trim() ? row.systemPrompt.trim() : null,
+      toolRestrictions: parseToolRestrictions(row.toolRestrictionsRaw),
+    })),
+  };
+}
 
 function cloneDocument(doc: AgentSettingsDocument): AgentSettingsDocument {
   return {
@@ -22,7 +57,7 @@ function cloneDocument(doc: AgentSettingsDocument): AgentSettingsDocument {
   };
 }
 
-function nextAgentId(existing: AgentSettings[]): string {
+function nextAgentId(existing: Array<Pick<AgentSettings, "id">>): string {
   const used = new Set(existing.map((agent) => agent.id));
   let index = existing.length + 1;
   while (used.has(`agent-${index}`)) {
@@ -31,44 +66,48 @@ function nextAgentId(existing: AgentSettings[]): string {
   return `agent-${index}`;
 }
 
-function normalizeSettings(
-  settings: AgentSettingsDocument,
-): AgentSettingsDocument {
-  return {
-    version:
-      Number.isFinite(settings.version) && settings.version > 0
-        ? Math.floor(settings.version)
-        : 1,
-    agents: settings.agents.map((agent) => ({
-      id: agent.id.trim(),
-      name: agent.name.trim(),
-      command: agent.command.trim(),
-      systemPrompt: agent.systemPrompt?.trim()
-        ? agent.systemPrompt.trim()
-        : null,
-      toolRestrictions: agent.toolRestrictions
-        .map((tool) => tool.trim())
-        .filter((tool) => tool.length > 0),
-    })),
-  };
-}
-
 type AgentSettingsPanelProps = {
   cockpitId: string;
 };
 
 export function AgentSettingsPanel({ cockpitId }: AgentSettingsPanelProps) {
   const queryClient = useQueryClient();
-  const [settings, setSettings] =
-    useState<AgentSettingsDocument>(emptyDocument);
+  const rowSeqRef = useRef(0);
+  const loadedCockpitIdRef = useRef<string>(cockpitId);
+  const [version, setVersion] = useState<number>(emptyDocument.version);
+  const [rows, setRows] = useState<EditableAgentRow[]>([]);
   const [baseline, setBaseline] =
     useState<AgentSettingsDocument>(emptyDocument);
+  const [hasUnsavedEdits, setHasUnsavedEdits] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+
+  function allocateRowKey(): string {
+    rowSeqRef.current += 1;
+    return `agent-row-${rowSeqRef.current}`;
+  }
+
+  function hydrateFromDocument(doc: AgentSettingsDocument) {
+    const snapshot = cloneDocument(doc);
+    setVersion(snapshot.version);
+    setRows(
+      snapshot.agents.map((agent) => ({
+        rowKey: allocateRowKey(),
+        id: agent.id,
+        name: agent.name,
+        command: agent.command,
+        systemPrompt: agent.systemPrompt,
+        toolRestrictionsRaw: agent.toolRestrictions.join("\n"),
+      })),
+    );
+    setBaseline(snapshot);
+    setHasUnsavedEdits(false);
+  }
 
   const {
     data: fetched,
     isLoading: loading,
     error: queryError,
+    refetch,
   } = useQuery({
     queryKey: ["agentSettings", cockpitId] as const,
     queryFn: () => agentSettingsGet({ cockpitId }),
@@ -78,22 +117,36 @@ export function AgentSettingsPanel({ cockpitId }: AgentSettingsPanelProps) {
     if (!fetched) {
       return;
     }
-    const snapshot = cloneDocument(fetched);
-    setSettings(snapshot);
-    setBaseline(snapshot);
-  }, [fetched]);
+    const cockpitChanged = loadedCockpitIdRef.current !== cockpitId;
+    if (!cockpitChanged && hasUnsavedEdits) {
+      return;
+    }
+    loadedCockpitIdRef.current = cockpitId;
+    hydrateFromDocument(fetched);
+  }, [cockpitId, fetched, hasUnsavedEdits]);
+
+  const normalizedDraft = useMemo(
+    () => toNormalizedDocument(version, rows),
+    [version, rows],
+  );
+
+  const dirty = useMemo(
+    () =>
+      hasUnsavedEdits ||
+      JSON.stringify(normalizedDraft) !== JSON.stringify(baseline),
+    [hasUnsavedEdits, normalizedDraft, baseline],
+  );
 
   const saveMutation = useMutation({
     mutationFn: () =>
-      agentSettingsSave({ cockpitId, settings: normalizeSettings(settings) }),
+      agentSettingsSave({ cockpitId, settings: normalizedDraft }),
     onSuccess: (saved) => {
-      const snapshot = cloneDocument(saved);
-      setSettings(snapshot);
-      setBaseline(snapshot);
+      hydrateFromDocument(saved);
       setNotice("settings saved");
-      queryClient.invalidateQueries({
-        queryKey: ["agentSettings", cockpitId] as const,
-      });
+      queryClient.setQueryData(
+        ["agentSettings", cockpitId] as const,
+        cloneDocument(saved),
+      );
     },
   });
 
@@ -103,49 +156,52 @@ export function AgentSettingsPanel({ cockpitId }: AgentSettingsPanelProps) {
       ? String(saveMutation.error)
       : null;
   const saving = saveMutation.isPending;
-  const dirty = useMemo(
-    () => JSON.stringify(settings) !== JSON.stringify(baseline),
-    [settings, baseline],
-  );
 
-  const updateAgent = <K extends keyof AgentSettings>(
-    index: number,
+  function updateRow<K extends EditableAgentField>(
+    rowKey: string,
     key: K,
-    value: AgentSettings[K],
-  ) => {
-    setSettings((current) => ({
-      ...current,
-      agents: current.agents.map((agent, agentIndex) =>
-        agentIndex === index ? { ...agent, [key]: value } : agent,
+    value: EditableAgentRow[K],
+  ) {
+    setRows((current) =>
+      current.map((row) =>
+        row.rowKey === rowKey ? { ...row, [key]: value } : row,
       ),
-    }));
+    );
+    setHasUnsavedEdits(true);
     setNotice(null);
-  };
+  }
 
-  const addAgent = () => {
-    setSettings((current) => ({
+  function addAgent() {
+    setRows((current) => [
       ...current,
-      agents: [
-        ...current.agents,
-        {
-          id: nextAgentId(current.agents),
-          name: "",
-          command: "codex",
-          systemPrompt: null,
-          toolRestrictions: [],
-        },
-      ],
-    }));
+      {
+        rowKey: allocateRowKey(),
+        id: nextAgentId(current),
+        name: "",
+        command: "codex",
+        systemPrompt: null,
+        toolRestrictionsRaw: "",
+      },
+    ]);
+    setHasUnsavedEdits(true);
     setNotice(null);
-  };
+  }
 
-  const removeAgent = (index: number) => {
-    setSettings((current) => ({
-      ...current,
-      agents: current.agents.filter((_, agentIndex) => agentIndex !== index),
-    }));
+  function removeAgent(rowKey: string) {
+    setRows((current) => current.filter((row) => row.rowKey !== rowKey));
+    setHasUnsavedEdits(true);
     setNotice(null);
-  };
+  }
+
+  function handleReload() {
+    setHasUnsavedEdits(false);
+    setNotice(null);
+    void refetch().then((res) => {
+      if (res.data) {
+        hydrateFromDocument(res.data);
+      }
+    });
+  }
 
   return (
     <div className="mx-auto flex w-full max-w-5xl flex-col gap-4">
@@ -163,11 +219,7 @@ export function AgentSettingsPanel({ cockpitId }: AgentSettingsPanelProps) {
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
-              onClick={() =>
-                queryClient.invalidateQueries({
-                  queryKey: ["agentSettings", cockpitId] as const,
-                })
-              }
+              onClick={handleReload}
               disabled={loading || saving}
               className="rounded-md border border-slate-600 px-3 py-1.5 text-sm text-slate-200 disabled:opacity-50"
             >
@@ -191,21 +243,17 @@ export function AgentSettingsPanel({ cockpitId }: AgentSettingsPanelProps) {
               type="number"
               min={1}
               aria-label="settings version"
-              value={settings.version}
+              value={version}
               onChange={(event) => {
                 const next = Number.parseInt(event.target.value, 10);
-                setSettings((current) => ({
-                  ...current,
-                  version: Number.isNaN(next) ? 1 : Math.max(1, next),
-                }));
+                setVersion(Number.isNaN(next) ? 1 : Math.max(1, next));
+                setHasUnsavedEdits(true);
                 setNotice(null);
               }}
               className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-sm text-slate-100"
             />
           </label>
-          <span className="text-slate-500">
-            agents: {settings.agents.length}
-          </span>
+          <span className="text-slate-500">agents: {rows.length}</span>
           {dirty ? (
             <span className="text-amber-300">unsaved changes</span>
           ) : (
@@ -229,9 +277,9 @@ export function AgentSettingsPanel({ cockpitId }: AgentSettingsPanelProps) {
       </section>
 
       <section className="space-y-3">
-        {settings.agents.map((agent, index) => (
+        {rows.map((row, index) => (
           <article
-            key={`${agent.id}-${index}`}
+            key={row.rowKey}
             className="rounded-xl border border-slate-800 bg-slate-900/70 p-4"
           >
             <div className="mb-3 flex items-center justify-between gap-2">
@@ -240,7 +288,7 @@ export function AgentSettingsPanel({ cockpitId }: AgentSettingsPanelProps) {
               </h3>
               <button
                 type="button"
-                onClick={() => removeAgent(index)}
+                onClick={() => removeAgent(row.rowKey)}
                 className="rounded border border-rose-900 px-2 py-1 text-xs uppercase tracking-[0.08em] text-rose-300"
               >
                 remove
@@ -251,9 +299,9 @@ export function AgentSettingsPanel({ cockpitId }: AgentSettingsPanelProps) {
                 id
                 <input
                   aria-label={`agent ${index + 1} id`}
-                  value={agent.id}
+                  value={row.id}
                   onChange={(event) =>
-                    updateAgent(index, "id", event.target.value)
+                    updateRow(row.rowKey, "id", event.target.value)
                   }
                   className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-sm normal-case tracking-normal text-slate-100"
                 />
@@ -262,9 +310,9 @@ export function AgentSettingsPanel({ cockpitId }: AgentSettingsPanelProps) {
                 name
                 <input
                   aria-label={`agent ${index + 1} name`}
-                  value={agent.name}
+                  value={row.name}
                   onChange={(event) =>
-                    updateAgent(index, "name", event.target.value)
+                    updateRow(row.rowKey, "name", event.target.value)
                   }
                   className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-sm normal-case tracking-normal text-slate-100"
                 />
@@ -273,9 +321,9 @@ export function AgentSettingsPanel({ cockpitId }: AgentSettingsPanelProps) {
                 command
                 <input
                   aria-label={`agent ${index + 1} command`}
-                  value={agent.command}
+                  value={row.command}
                   onChange={(event) =>
-                    updateAgent(index, "command", event.target.value)
+                    updateRow(row.rowKey, "command", event.target.value)
                   }
                   className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-sm normal-case tracking-normal text-slate-100"
                 />
@@ -284,10 +332,10 @@ export function AgentSettingsPanel({ cockpitId }: AgentSettingsPanelProps) {
                 system prompt
                 <textarea
                   aria-label={`agent ${index + 1} system prompt`}
-                  value={agent.systemPrompt ?? ""}
+                  value={row.systemPrompt ?? ""}
                   onChange={(event) =>
-                    updateAgent(
-                      index,
+                    updateRow(
+                      row.rowKey,
                       "systemPrompt",
                       event.target.value || null,
                     )
@@ -300,15 +348,12 @@ export function AgentSettingsPanel({ cockpitId }: AgentSettingsPanelProps) {
                 tool restrictions (comma or newline separated)
                 <textarea
                   aria-label={`agent ${index + 1} tool restrictions`}
-                  value={agent.toolRestrictions.join("\n")}
+                  value={row.toolRestrictionsRaw}
                   onChange={(event) =>
-                    updateAgent(
-                      index,
-                      "toolRestrictions",
-                      event.target.value
-                        .split(/[\n,]/)
-                        .map((tool) => tool.trim())
-                        .filter((tool) => tool.length > 0),
+                    updateRow(
+                      row.rowKey,
+                      "toolRestrictionsRaw",
+                      event.target.value,
                     )
                   }
                   rows={3}

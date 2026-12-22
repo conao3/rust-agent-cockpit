@@ -1,16 +1,21 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useMemo, useState } from "react";
-import { buildCockpitSearch } from "../mvpBootstrap";
+import { type ChangeEvent, useMemo, useState } from "react";
+import { buildCockpitSearch, buildCockpitSearchParams } from "../mvpBootstrap";
 import { worktreeList } from "../worktreeApi";
 
 const members = ["Leader", "MemberA", "MemberB"] as const;
+type BootstrapMember = (typeof members)[number];
 
 type BootstrapFormState = {
   taskId: string;
-  member: (typeof members)[number];
+  member: BootstrapMember;
   cwd: string;
 };
+
+function isBootstrapMember(value: string): value is BootstrapMember {
+  return value === "Leader" || value === "MemberA" || value === "MemberB";
+}
 
 const defaultFormState: BootstrapFormState = {
   taskId: "",
@@ -43,6 +48,38 @@ export function MvpRoute() {
     [form],
   );
 
+  const searchParams = useMemo(
+    () =>
+      buildCockpitSearchParams({
+        taskId: form.taskId,
+        member: form.member,
+        cwd: form.cwd,
+      }),
+    [form],
+  );
+
+  function handleMemberChange(event: ChangeEvent<HTMLSelectElement>) {
+    const nextValue = event.target.value;
+    if (!isBootstrapMember(nextValue)) {
+      return;
+    }
+    setForm((current) => ({
+      ...current,
+      member: nextValue,
+    }));
+  }
+
+  function handleReload() {
+    void refetch();
+  }
+
+  function handleUseCwd(worktreeDir: string) {
+    setForm((current) => ({
+      ...current,
+      cwd: worktreeDir,
+    }));
+  }
+
   return (
     <div className="h-full overflow-auto p-4 sm:p-6">
       <div className="mx-auto flex w-full max-w-5xl flex-col gap-4">
@@ -67,7 +104,7 @@ export function MvpRoute() {
               </Link>
               <button
                 type="button"
-                onClick={() => void refetch()}
+                onClick={handleReload}
                 disabled={loading}
                 className="rounded-md border border-slate-600 px-3 py-1.5 text-sm text-slate-200 disabled:opacity-50"
               >
@@ -97,12 +134,7 @@ export function MvpRoute() {
               <select
                 aria-label="member"
                 value={form.member}
-                onChange={(event) =>
-                  setForm((current) => ({
-                    ...current,
-                    member: event.target.value as BootstrapFormState["member"],
-                  }))
-                }
+                onChange={handleMemberChange}
                 className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-sm normal-case tracking-normal text-slate-100"
               >
                 {members.map((member) => (
@@ -130,12 +162,14 @@ export function MvpRoute() {
           </div>
 
           <div className="mt-4 flex flex-wrap items-center gap-2">
-            <a
-              href={`/agent-cockpit/default${search}`}
+            <Link
+              to="/agent-cockpit/$cockpit_id"
+              params={{ cockpit_id: "default" }}
+              search={searchParams}
               className="rounded-md border border-cyan-400 bg-cyan-400 px-3 py-1.5 text-sm font-semibold text-slate-900 transition hover:brightness-110"
             >
               start cockpit session
-            </a>
+            </Link>
             <span className="text-xs text-slate-500">
               /agent-cockpit/default{search || ""}
             </span>
@@ -187,12 +221,7 @@ export function MvpRoute() {
                     </span>
                     <button
                       type="button"
-                      onClick={() => {
-                        setForm((current) => ({
-                          ...current,
-                          cwd: row.worktreeDir,
-                        }));
-                      }}
+                      onClick={() => handleUseCwd(row.worktreeDir)}
                       className="rounded border border-slate-600 px-2 py-1 text-xs uppercase tracking-[0.08em] text-slate-200 hover:border-cyan-300 hover:text-cyan-100"
                     >
                       use cwd

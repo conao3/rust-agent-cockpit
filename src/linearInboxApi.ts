@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { createPayloadParser } from "./parse";
 
 type LinearMessageDecision = "delivered" | "duplicate" | "unroutable";
 
@@ -20,37 +21,15 @@ export type LinearMessageIngestResponse = {
   eventKey: string;
 };
 
-function fail(message: string): never {
-  throw new Error(`linear inbox response invalid: ${message}`);
-}
-
-function asRecord(value: unknown, path: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    fail(`${path} must be object`);
-  }
-  return value as Record<string, unknown>;
-}
-
-function asString(value: unknown, path: string): string {
-  if (typeof value !== "string") {
-    fail(`${path} must be string`);
-  }
-  return value;
-}
-
-function asStringOrNull(value: unknown, path: string): string | null {
-  if (value === null) {
-    return null;
-  }
-  return asString(value, path);
-}
+const { fail, asRecord, asArray, asString, asStringOrNull } =
+  createPayloadParser("linear inbox response invalid");
 
 function asDecision(value: unknown, path: string): LinearMessageDecision {
   const raw = asString(value, path);
   if (raw === "delivered" || raw === "duplicate" || raw === "unroutable") {
     return raw;
   }
-  fail(`${path} must be valid linear message decision`);
+  return fail(`${path} must be valid linear message decision`);
 }
 
 export function parseLinearMessageIngestResponse(
@@ -95,10 +74,7 @@ export async function linearIngestPollComments(
       comments: comments.map(toReq),
     },
   });
-  if (!Array.isArray(payload)) {
-    fail("root must be array");
-  }
-  return payload.map((entry, index) =>
+  return asArray(payload, "root").map((entry, index) =>
     parseLinearMessageIngestResponse(asRecord(entry, `root[${index}]`)),
   );
 }

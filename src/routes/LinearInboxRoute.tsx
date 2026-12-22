@@ -1,9 +1,7 @@
+import { useMutation } from "@tanstack/react-query";
 import { useParams } from "@tanstack/react-router";
-import { FormEvent, useState } from "react";
-import {
-  LinearMessageIngestResponse,
-  linearIngestWebhookComment,
-} from "../linearInboxApi";
+import { type FormEvent, useState } from "react";
+import { linearIngestWebhookComment } from "../linearInboxApi";
 
 type FormState = {
   issueId: string;
@@ -31,34 +29,29 @@ export function LinearInboxRoute() {
     from: "/agent-cockpit/$cockpit_id/inbox",
   });
   const [form, setForm] = useState<FormState>(initialForm);
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [response, setResponse] = useState<LinearMessageIngestResponse | null>(
-    null,
-  );
-  const [error, setError] = useState<string | null>(null);
 
-  async function onSubmit(event: FormEvent<HTMLFormElement>) {
+  const ingestMutation = useMutation({
+    mutationFn: linearIngestWebhookComment,
+  });
+
+  function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setError(null);
-    setResponse(null);
-    setIsSubmitting(true);
-    try {
-      const result = await linearIngestWebhookComment({
-        issueId: form.issueId,
-        body: form.body,
-        targetMember: form.targetMember || undefined,
-        commentId: form.commentId || undefined,
-        source: form.source || undefined,
-      });
-      setResponse(result);
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "failed to ingest linear comment",
-      );
-    } finally {
-      setIsSubmitting(false);
-    }
+    ingestMutation.mutate({
+      issueId: form.issueId,
+      body: form.body,
+      targetMember: form.targetMember || undefined,
+      commentId: form.commentId || undefined,
+      source: form.source || undefined,
+    });
   }
+
+  const error = ingestMutation.error
+    ? ingestMutation.error instanceof Error
+      ? ingestMutation.error.message
+      : "failed to ingest linear comment"
+    : null;
+  const response = ingestMutation.data ?? null;
+  const isSubmitting = ingestMutation.isPending;
 
   return (
     <div className="mx-auto flex h-full w-full max-w-3xl flex-col gap-6 p-6 text-slate-100">
@@ -142,7 +135,10 @@ export function LinearInboxRoute() {
       </form>
 
       {error ? (
-        <div className="m-0 rounded-md border border-rose-800 bg-rose-950/50 p-3 text-sm text-rose-200">
+        <div
+          role="alert"
+          className="m-0 rounded-md border border-rose-800 bg-rose-950/50 p-3 text-sm text-rose-200"
+        >
           {error}
         </div>
       ) : null}

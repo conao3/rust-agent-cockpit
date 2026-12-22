@@ -2,9 +2,11 @@ import {
   Link,
   Navigate,
   Outlet,
+  createMemoryHistory,
   createRootRoute,
   createRoute,
   createRouter,
+  useParams,
 } from "@tanstack/react-router";
 import { CockpitListRoute } from "./routes/CockpitListRoute";
 import { HomeRoute } from "./routes/HomeRoute";
@@ -17,7 +19,49 @@ import { WorktreeManagerRoute } from "./routes/WorktreeManagerRoute";
 const navLinkClass =
   "rounded-full border border-slate-600 px-3 py-1 text-[11px] font-semibold uppercase tracking-[0.1em] text-slate-300 transition hover:border-cyan-300 hover:text-cyan-100";
 
+type CockpitRouteSearch = {
+  pty?: string;
+  task_id?: string;
+  taskId?: string;
+  agent?: string;
+  member?: string;
+  cwd?: string;
+};
+
+function parseOptionalSearchParam(value: unknown): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function validateCockpitSearch(
+  search: Record<string, unknown>,
+): CockpitRouteSearch {
+  const result: CockpitRouteSearch = {};
+  const pty = parseOptionalSearchParam(search.pty);
+  const taskIdSnake = parseOptionalSearchParam(search.task_id);
+  const taskIdCamel = parseOptionalSearchParam(search.taskId);
+  const agent = parseOptionalSearchParam(search.agent);
+  const member = parseOptionalSearchParam(search.member);
+  const cwd = parseOptionalSearchParam(search.cwd);
+  if (pty) result.pty = pty;
+  if (taskIdSnake) result.task_id = taskIdSnake;
+  if (taskIdCamel) result.taskId = taskIdCamel;
+  if (agent) result.agent = agent;
+  if (member) result.member = member;
+  if (cwd) result.cwd = cwd;
+  return result;
+}
+
 function RootLayout() {
+  const params = useParams({ strict: false });
+  const activeCockpitId =
+    typeof params.cockpit_id === "string" && params.cockpit_id.trim().length > 0
+      ? params.cockpit_id
+      : "default";
+
   return (
     <div className="flex h-full w-full flex-col">
       <header className="flex items-center justify-between gap-3 border-b border-slate-800 bg-slate-950/95 px-3 py-2">
@@ -45,7 +89,7 @@ function RootLayout() {
           </Link>
           <Link
             to="/agent-cockpit/$cockpit_id/settings"
-            params={{ cockpit_id: "default" }}
+            params={{ cockpit_id: activeCockpitId }}
             className={navLinkClass}
             activeProps={{
               className: `${navLinkClass} border-cyan-300 bg-cyan-300 text-slate-900`,
@@ -55,7 +99,7 @@ function RootLayout() {
           </Link>
           <Link
             to="/agent-cockpit/$cockpit_id/tasks"
-            params={{ cockpit_id: "default" }}
+            params={{ cockpit_id: activeCockpitId }}
             className={navLinkClass}
             activeProps={{
               className: `${navLinkClass} border-cyan-300 bg-cyan-300 text-slate-900`,
@@ -65,7 +109,7 @@ function RootLayout() {
           </Link>
           <Link
             to="/agent-cockpit/$cockpit_id/inbox"
-            params={{ cockpit_id: "default" }}
+            params={{ cockpit_id: activeCockpitId }}
             className={navLinkClass}
             activeProps={{
               className: `${navLinkClass} border-cyan-300 bg-cyan-300 text-slate-900`,
@@ -75,7 +119,7 @@ function RootLayout() {
           </Link>
           <Link
             to="/agent-cockpit/$cockpit_id/worktrees"
-            params={{ cockpit_id: "default" }}
+            params={{ cockpit_id: activeCockpitId }}
             className={navLinkClass}
             activeProps={{
               className: `${navLinkClass} border-cyan-300 bg-cyan-300 text-slate-900`,
@@ -111,6 +155,7 @@ const mvpRoute = createRoute({
 const cockpitRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/agent-cockpit/$cockpit_id",
+  validateSearch: validateCockpitSearch,
   component: HomeRoute,
 });
 
@@ -199,9 +244,16 @@ const routeTree = rootRoute.addChildren([
   worktreeRoute,
 ]);
 
-export const router = createRouter({
-  routeTree,
-});
+export function createAppRouter(
+  history?: ReturnType<typeof createMemoryHistory>,
+) {
+  return createRouter({
+    routeTree,
+    ...(history ? { history } : {}),
+  });
+}
+
+export const router = createAppRouter();
 
 declare module "@tanstack/react-router" {
   interface Register {

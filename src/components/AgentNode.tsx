@@ -96,7 +96,7 @@ function EmbeddedTerminal({
       });
     });
 
-    const sendResize = () => {
+    function sendResize() {
       const id = ptyId;
       if (!id) {
         return;
@@ -107,7 +107,7 @@ function EmbeddedTerminal({
             terminal.writeln(`\r\n[pty_resize error] ${String(error)}`);
         },
       );
-    };
+    }
 
     const observer = new ResizeObserver(() => {
       fitAddon.fit();
@@ -115,13 +115,13 @@ function EmbeddedTerminal({
     });
     observer.observe(host);
 
-    const close = (id: string) => {
+    function close(id: string) {
       void closePty({ id }).catch((error) => {
         console.error("Could not close terminal", error);
       });
-    };
+    }
 
-    const bootstrap = async () => {
+    async function bootstrap() {
       try {
         const unlisten = await listen<PtyOutputPayload>(
           "pty-output",
@@ -171,7 +171,7 @@ function EmbeddedTerminal({
           terminal.writeln(`\r\n[terminal startup error] ${String(error)}`);
         }
       }
-    };
+    }
 
     bootstrap();
 
@@ -199,7 +199,7 @@ function EmbeddedTerminal({
 export function AgentNode({ id, data }: NodeProps<AgentNodeData>) {
   const { setNodes } = useReactFlow();
 
-  const toggle = () => {
+  function toggle() {
     setNodes((nodes) =>
       nodes.map((node) =>
         node.id === id
@@ -211,7 +211,7 @@ export function AgentNode({ id, data }: NodeProps<AgentNodeData>) {
           : node,
       ),
     );
-  };
+  }
 
   if (data.expanded) {
     return (

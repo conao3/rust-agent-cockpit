@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { createPayloadParser } from "./parse";
 
 type WorktreeCreateRequest = {
   branch: string;
@@ -43,30 +44,9 @@ export type WorktreeListItem = {
   exists: boolean;
 };
 
-function fail(message: string): never {
-  throw new Error(`worktree response invalid: ${message}`);
-}
-
-function asRecord(value: unknown, path: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    fail(`${path} must be object`);
-  }
-  return value as Record<string, unknown>;
-}
-
-function asString(value: unknown, path: string): string {
-  if (typeof value !== "string") {
-    fail(`${path} must be string`);
-  }
-  return value;
-}
-
-function asBoolean(value: unknown, path: string): boolean {
-  if (typeof value !== "boolean") {
-    fail(`${path} must be boolean`);
-  }
-  return value;
-}
+const { asRecord, asArray, asString, asBoolean } = createPayloadParser(
+  "worktree response invalid",
+);
 
 function parseLifecycle(payload: unknown): WorktreeLifecycleResponse {
   const record = asRecord(payload, "root");
@@ -91,10 +71,7 @@ function parseDelete(payload: unknown): WorktreeDeleteResponse {
 }
 
 function parseList(payload: unknown): WorktreeListItem[] {
-  if (!Array.isArray(payload)) {
-    fail("root must be array");
-  }
-  return payload.map((entry, index) => {
+  return asArray(payload, "root").map((entry, index) => {
     const record = asRecord(entry, `root[${index}]`);
     return {
       branch: asString(record.branch, `root[${index}].branch`),

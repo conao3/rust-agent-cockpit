@@ -66,13 +66,13 @@ export function CockpitListRoute() {
 
   const filtered = useMemo(() => filterCockpits(rows, query), [rows, query]);
 
-  const onDelete = (id: string) => {
+  function onDelete(id: string) {
     if (!window.confirm(`Delete cockpit ${id}?`)) {
       return;
     }
     setPendingId(id);
     deleteMutation.mutate(id);
-  };
+  }
 
   return (
     <div className="h-full overflow-auto p-4 sm:p-6">

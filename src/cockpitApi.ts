@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { createPayloadParser } from "./parse";
 
 export type CockpitDocument = {
   id: string;
@@ -21,37 +22,8 @@ type CockpitDeleteResponse = {
   removed: boolean;
 };
 
-function fail(message: string): never {
-  throw new Error(`cockpit response invalid: ${message}`);
-}
-
-function asRecord(value: unknown, path: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    fail(`${path} must be object`);
-  }
-  return value as Record<string, unknown>;
-}
-
-function asString(value: unknown, path: string): string {
-  if (typeof value !== "string") {
-    fail(`${path} must be string`);
-  }
-  return value;
-}
-
-function asNullableString(value: unknown, path: string): string | null {
-  if (value === null) {
-    return null;
-  }
-  return asString(value, path);
-}
-
-function asBoolean(value: unknown, path: string): boolean {
-  if (typeof value !== "boolean") {
-    fail(`${path} must be boolean`);
-  }
-  return value;
-}
+const { asRecord, asArray, asString, asStringOrNull, asBoolean } =
+  createPayloadParser("cockpit response invalid");
 
 function parseCockpit(payload: unknown, path = "root"): CockpitDocument {
   const record = asRecord(payload, path);
@@ -59,16 +31,15 @@ function parseCockpit(payload: unknown, path = "root"): CockpitDocument {
     id: asString(record.id, `${path}.id`),
     title: asString(record.title, `${path}.title`),
     cwd: asString(record.cwd, `${path}.cwd`),
-    taskId: asNullableString(record.taskId, `${path}.taskId`),
-    member: asNullableString(record.member, `${path}.member`),
+    taskId: asStringOrNull(record.taskId, `${path}.taskId`),
+    member: asStringOrNull(record.member, `${path}.member`),
   };
 }
 
 function parseCockpitList(payload: unknown): CockpitDocument[] {
-  if (!Array.isArray(payload)) {
-    fail("root must be array");
-  }
-  return payload.map((entry, index) => parseCockpit(entry, `root[${index}]`));
+  return asArray(payload, "root").map((entry, index) =>
+    parseCockpit(entry, `root[${index}]`),
+  );
 }
 
 function parseDelete(payload: unknown): CockpitDeleteResponse {

@@ -1,3 +1,5 @@
+import { createPayloadParser } from "./parse";
+
 const hookLifecycleEventKinds = [
   "input_wait",
   "tool_running",
@@ -19,37 +21,8 @@ type HookLifecycleEvent = {
   rawHookEvent: string | null;
 };
 
-function fail(message: string): never {
-  throw new Error(`hook lifecycle event invalid: ${message}`);
-}
-
-function asRecord(value: unknown, path: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    fail(`${path} must be object`);
-  }
-  return value as Record<string, unknown>;
-}
-
-function asString(value: unknown, path: string): string {
-  if (typeof value !== "string") {
-    fail(`${path} must be string`);
-  }
-  return value;
-}
-
-function asStringOrNull(value: unknown, path: string): string | null {
-  if (value === null) {
-    return null;
-  }
-  return asString(value, path);
-}
-
-function asNumber(value: unknown, path: string): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) {
-    fail(`${path} must be finite number`);
-  }
-  return value;
-}
+const { fail, asRecord, asString, asStringOrNull, asNumber } =
+  createPayloadParser("hook lifecycle event invalid");
 
 function asHookEventKind(value: unknown, path: string): HookLifecycleEventKind {
   const parsed = asString(value, path);
@@ -61,7 +34,7 @@ function asHookEventKind(value: unknown, path: string): HookLifecycleEventKind {
   ) {
     return parsed;
   }
-  fail(`${path} must be valid hook event kind`);
+  return fail(`${path} must be valid hook event kind`);
 }
 
 function asLifecycleState(
@@ -78,7 +51,7 @@ function asLifecycleState(
   ) {
     return parsed;
   }
-  fail(`${path} must be valid lifecycle state`);
+  return fail(`${path} must be valid lifecycle state`);
 }
 
 export function parseHookLifecycleEvent(payload: unknown): HookLifecycleEvent {

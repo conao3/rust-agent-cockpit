@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { createPayloadParser } from "./parse";
 
 export type AgentSettings = {
   id: string;
@@ -22,36 +23,13 @@ type AgentSettingsSaveRequest = {
   settings: AgentSettingsDocument;
 };
 
-function fail(message: string): never {
-  throw new Error(`agent settings response invalid: ${message}`);
-}
-
-function asRecord(value: unknown, path: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    fail(`${path} must be object`);
-  }
-  return value as Record<string, unknown>;
-}
-
-function asString(value: unknown, path: string): string {
-  if (typeof value !== "string") {
-    fail(`${path} must be string`);
-  }
-  return value;
-}
-
-function asStringOrNull(value: unknown, path: string): string | null {
-  if (value === null) {
-    return null;
-  }
-  return asString(value, path);
-}
+const { fail, asRecord, asArray, asString, asStringOrNull } =
+  createPayloadParser("agent settings response invalid");
 
 function asStringList(value: unknown, path: string): string[] {
-  if (!Array.isArray(value)) {
-    fail(`${path} must be array`);
-  }
-  return value.map((entry, index) => asString(entry, `${path}[${index}]`));
+  return asArray(value, path).map((entry, index) =>
+    asString(entry, `${path}[${index}]`),
+  );
 }
 
 function parseAgentSettingsDocument(payload: unknown): AgentSettingsDocument {
@@ -62,12 +40,9 @@ function parseAgentSettingsDocument(payload: unknown): AgentSettingsDocument {
     !Number.isFinite(version) ||
     version <= 0
   ) {
-    fail("root.version must be positive number");
+    return fail("root.version must be positive number");
   }
-  const agents = root.agents;
-  if (!Array.isArray(agents)) {
-    fail("root.agents must be array");
-  }
+  const agents = asArray(root.agents, "root.agents");
   return {
     version: Math.floor(version),
     agents: agents.map((agent, index) => {

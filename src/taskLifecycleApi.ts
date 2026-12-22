@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { createPayloadParser } from "./parse";
 
 export const lifecycleStates = [
   "sent",
@@ -66,30 +67,8 @@ type LifecycleIngestResponse = {
   updatedAtMs: number;
 };
 
-function fail(message: string): never {
-  throw new Error(`task lifecycle response invalid: ${message}`);
-}
-
-function asRecord(value: unknown, path: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    fail(`${path} must be object`);
-  }
-  return value as Record<string, unknown>;
-}
-
-function asString(value: unknown, path: string): string {
-  if (typeof value !== "string") {
-    fail(`${path} must be string`);
-  }
-  return value;
-}
-
-function asStringOrNull(value: unknown, path: string): string | null {
-  if (value === null) {
-    return null;
-  }
-  return asString(value, path);
-}
+const { fail, asRecord, asString, asStringOrNull, asNumber } =
+  createPayloadParser("task lifecycle response invalid");
 
 function asOptionalNumber(value: unknown, path: string): number | null {
   if (value === null || value === undefined) {
@@ -98,19 +77,12 @@ function asOptionalNumber(value: unknown, path: string): number | null {
   return asNumber(value, path);
 }
 
-function asNumber(value: unknown, path: string): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) {
-    fail(`${path} must be finite number`);
-  }
-  return value;
-}
-
 function asDecision(value: unknown, path: string): LifecycleDecision {
   const raw = asString(value, path);
   if (raw === "applied" || raw === "duplicate" || raw === "stale") {
     return raw;
   }
-  fail(`${path} must be valid lifecycle decision`);
+  return fail(`${path} must be valid lifecycle decision`);
 }
 
 function asState(value: unknown, path: string): LifecycleState {
@@ -124,7 +96,7 @@ function asState(value: unknown, path: string): LifecycleState {
   ) {
     return raw;
   }
-  fail(`${path} must be valid lifecycle state`);
+  return fail(`${path} must be valid lifecycle state`);
 }
 
 function asOptionalState(value: unknown, path: string): LifecycleState | null {
@@ -137,7 +109,7 @@ function asOptionalState(value: unknown, path: string): LifecycleState | null {
 function asHistoryLen(value: unknown, path: string): number {
   const parsed = asNumber(value, path);
   if (!Number.isInteger(parsed) || parsed < 0) {
-    fail(`${path} must be non-negative integer`);
+    return fail(`${path} must be non-negative integer`);
   }
   return parsed;
 }

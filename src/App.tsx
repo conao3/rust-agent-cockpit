@@ -11,9 +11,7 @@ import { AgentNode, type AgentNodeData } from "./components/AgentNode";
 
 export function resolvePtyCreateContext(search: string) {
   const params = new URLSearchParams(search);
-  const firstNonEmpty = (
-    ...values: Array<string | null>
-  ): string | undefined => {
+  function firstNonEmpty(...values: Array<string | null>): string | undefined {
     for (const value of values) {
       if (value) {
         const trimmed = value.trim();
@@ -23,7 +21,7 @@ export function resolvePtyCreateContext(search: string) {
       }
     }
     return undefined;
-  };
+  }
   return {
     cwd: firstNonEmpty(params.get("cwd")),
     taskId: firstNonEmpty(

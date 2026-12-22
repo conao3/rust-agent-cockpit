@@ -1,6 +1,12 @@
+import {
+  useMutation,
+  useQueries,
+  useQueryClient,
+  type QueryClient,
+} from "@tanstack/react-query";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useParams } from "@tanstack/react-router";
-import { useEffect, useMemo, useState } from "react";
+import { type ChangeEvent, useEffect, useMemo, useState } from "react";
 import {
   lifecycleStates,
   monitoringGetLifecycleState,
@@ -11,6 +17,9 @@ import {
   type LifecycleState,
   type TaskLifecycleSnapshot,
 } from "../taskLifecycleApi";
+
+const ACK_SLA_THRESHOLD_MS = 10 * 60_000;
+const HEARTBEAT_SLA_THRESHOLD_MS = 20 * 60_000;
 
 const uiStates = [
   "queued",
@@ -24,6 +33,12 @@ const uiStates = [
 type UiState = (typeof uiStates)[number];
 
 type MemberFilter = "all" | string;
+
+type TrackedTarget = {
+  taskId: string;
+  member: string;
+  fallbackTitle: string | null;
+};
 
 type TrackedTask = {
   taskId: string;
@@ -41,6 +56,26 @@ type TaskSla = {
   status: SlaStatus;
   elapsedMs: number | null;
 };
+
+function isUiState(value: string): value is UiState {
+  return (
+    value === "queued" ||
+    value === "sent" ||
+    value === "acknowledged" ||
+    value === "in_progress" ||
+    value === "in_review" ||
+    value === "done" ||
+    value === "failed"
+  );
+}
+
+function isStatusFilter(value: string): value is UiState | "all" {
+  return value === "all" || isUiState(value);
+}
+
+function taskQueryKey(taskId: string, member: string) {
+  return ["taskLifecycle", taskId, member] as const;
+}
 
 function formatElapsed(elapsedMs: number | null): string {
   if (elapsedMs === null) {
@@ -62,12 +97,18 @@ function formatElapsed(elapsedMs: number | null): string {
 }
 
 function toUiState(task: TrackedTask): UiState {
-  const event = task.lastEventId?.toLowerCase() ?? "";
-  if (event.includes("in_review")) {
-    return "in_review";
+  if (task.state === "done") {
+    return "done";
   }
-  if (event.includes("queued")) {
-    return "queued";
+  if (task.state === "failed") {
+    return "failed";
+  }
+  const event = task.lastEventId?.toLowerCase() ?? "";
+  if (
+    task.state === "in_progress" &&
+    /(?:^|[^a-z0-9])in_review(?:$|[^a-z0-9])/.test(event)
+  ) {
+    return "in_review";
   }
   switch (task.state) {
     case "sent":
@@ -76,10 +117,6 @@ function toUiState(task: TrackedTask): UiState {
       return "acknowledged";
     case "in_progress":
       return "in_progress";
-    case "done":
-      return "done";
-    case "failed":
-      return "failed";
     default:
       return "queued";
   }
@@ -110,10 +147,11 @@ function toSla(task: TrackedTask, now: number): TaskSla {
     return { status: "ok", elapsedMs: null };
   }
   const elapsedMs = Math.max(0, now - task.updatedAtMs);
-  if (task.state === "done" || task.state === "failed") {
+  if (task.state === null || task.state === "done" || task.state === "failed") {
     return { status: "ok", elapsedMs };
   }
-  const thresholdMs = task.state === "sent" ? 60_000 : 120_000;
+  const thresholdMs =
+    task.state === "sent" ? ACK_SLA_THRESHOLD_MS : HEARTBEAT_SLA_THRESHOLD_MS;
   if (elapsedMs >= thresholdMs) {
     return { status: "breach", elapsedMs };
   }
@@ -123,12 +161,8 @@ function toSla(task: TrackedTask, now: number): TaskSla {
   return { status: "ok", elapsedMs };
 }
 
-function applySnapshot(
-  current: TrackedTask[],
-  snapshot: TaskLifecycleSnapshot,
-): TrackedTask[] {
-  const key = `${snapshot.taskId}:${snapshot.member}`;
-  const nextRow: TrackedTask = {
+function snapshotToTrackedTask(snapshot: TaskLifecycleSnapshot): TrackedTask {
+  return {
     taskId: snapshot.taskId,
     member: snapshot.member,
     title: snapshot.title,
@@ -137,72 +171,75 @@ function applySnapshot(
     historyLen: snapshot.historyLen,
     lastEventId: snapshot.lastEventId,
   };
-  const index = current.findIndex(
-    (entry) => `${entry.taskId}:${entry.member}` === key,
-  );
-  if (index < 0) {
-    return [...current, nextRow];
-  }
-  const copy = [...current];
-  copy[index] = {
-    ...copy[index],
-    ...nextRow,
-  };
-  return copy;
 }
 
-function updateFromIngest(
-  current: TrackedTask[],
-  payload: ReturnType<typeof parseLifecycleIngestResponse>,
-): TrackedTask[] {
-  const key = `${payload.taskId}:${payload.member}`;
-  const index = current.findIndex(
-    (entry) => `${entry.taskId}:${entry.member}` === key,
-  );
-  if (index < 0) {
-    return [
-      ...current,
-      {
-        taskId: payload.taskId,
-        member: payload.member,
-        title: null,
-        state: payload.currentState,
-        updatedAtMs: payload.updatedAtMs,
-        historyLen: 0,
-        lastEventId: payload.eventKey,
-      },
-    ];
-  }
-  const copy = [...current];
-  copy[index] = {
-    ...copy[index],
-    state: payload.currentState,
-    updatedAtMs: payload.updatedAtMs,
-    lastEventId: payload.eventKey,
-  };
-  return copy;
-}
-
-const initialTasks: TrackedTask[] = [
-  {
-    taskId: "CON-107",
-    member: "MemberB",
-    title: "Task Lifecycle Monitor",
-    state: "in_progress",
+function emptyTrackedTask(target: TrackedTarget): TrackedTask {
+  return {
+    taskId: target.taskId,
+    member: target.member,
+    title: target.fallbackTitle,
+    state: null,
     updatedAtMs: null,
     historyLen: 0,
     lastEventId: null,
-  },
-];
+  };
+}
+
+async function fetchTrackedTaskSnapshot(
+  target: TrackedTarget,
+  queryClient: QueryClient,
+): Promise<TrackedTask> {
+  try {
+    const snapshot = await taskGetLifecycle({
+      taskId: target.taskId,
+      member: target.member,
+    });
+    return snapshotToTrackedTask(snapshot);
+  } catch {
+    try {
+      const fallback = await monitoringGetLifecycleState({
+        taskId: target.taskId,
+        member: target.member,
+      });
+      if (fallback) {
+        const existing = queryClient.getQueryData<TrackedTask>(
+          taskQueryKey(target.taskId, target.member),
+        );
+        return {
+          taskId: fallback.taskId,
+          member: fallback.member,
+          title: existing?.title ?? target.fallbackTitle,
+          state: fallback.state,
+          updatedAtMs: fallback.updatedAtMs,
+          historyLen: fallback.historyLen,
+          lastEventId: fallback.lastEventId,
+        };
+      }
+    } catch {
+      const cached = queryClient.getQueryData<TrackedTask>(
+        taskQueryKey(target.taskId, target.member),
+      );
+      if (cached) {
+        return cached;
+      }
+    }
+    return (
+      queryClient.getQueryData<TrackedTask>(
+        taskQueryKey(target.taskId, target.member),
+      ) ?? emptyTrackedTask(target)
+    );
+  }
+}
 
 export function TaskLifecycleRoute() {
   const { cockpit_id: cockpitId } = useParams({
     from: "/agent-cockpit/$cockpit_id/tasks",
   });
-  const [tasks, setTasks] = useState<TrackedTask[]>(initialTasks);
-  const [taskIdInput, setTaskIdInput] = useState("CON-107");
-  const [memberInput, setMemberInput] = useState("MemberB");
-  const [titleInput, setTitleInput] = useState("Task Lifecycle Monitor");
+  const queryClient = useQueryClient();
+  const [trackedTargets, setTrackedTargets] = useState<TrackedTarget[]>([]);
+  const [taskIdInput, setTaskIdInput] = useState("");
+  const [memberInput, setMemberInput] = useState("MemberA");
+  const [titleInput, setTitleInput] = useState("");
   const [statusFilter, setStatusFilter] = useState<UiState | "all">("all");
   const [memberFilter, setMemberFilter] = useState<MemberFilter>("all");
   const [query, setQuery] = useState("");
@@ -219,100 +256,194 @@ export function TaskLifecycleRoute() {
     };
   }, []);
 
-  const refresh = async () => {
-    setMessage(null);
-    const refreshed = await Promise.all(
-      tasks.map(async (entry) => {
-        try {
-          const snapshot = await taskGetLifecycle({
-            taskId: entry.taskId,
-            member: entry.member,
-          });
-          return {
-            ...entry,
-            title: snapshot.title,
-            state: snapshot.state,
-            updatedAtMs: snapshot.updatedAtMs,
-            historyLen: snapshot.historyLen,
-            lastEventId: snapshot.lastEventId,
-          } satisfies TrackedTask;
-        } catch {
-          const fallback = await monitoringGetLifecycleState({
-            taskId: entry.taskId,
-            member: entry.member,
-          });
-          if (!fallback) {
-            return entry;
-          }
-          return {
-            ...entry,
-            state: fallback.state,
-            updatedAtMs: fallback.updatedAtMs,
-            historyLen: fallback.historyLen,
-            lastEventId: fallback.lastEventId,
-          } satisfies TrackedTask;
-        }
-      }),
-    );
-    setTasks(refreshed);
-  };
+  const taskQueries = useQueries({
+    queries: trackedTargets.map((target) => ({
+      queryKey: taskQueryKey(target.taskId, target.member),
+      queryFn: () => fetchTrackedTaskSnapshot(target, queryClient),
+      staleTime: 30_000,
+    })),
+  });
+
+  const tasks = useMemo(
+    () =>
+      trackedTargets.map(
+        (target, index) =>
+          taskQueries[index]?.data ??
+          queryClient.getQueryData<TrackedTask>(
+            taskQueryKey(target.taskId, target.member),
+          ) ??
+          emptyTrackedTask(target),
+      ),
+    [trackedTargets, taskQueries, queryClient],
+  );
 
   useEffect(() => {
-    void refresh();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  useEffect(() => {
+    let disposed = false;
     let detach: UnlistenFn | undefined;
-    const subscribe = async () => {
-      detach = await listen<unknown>("monitoring-lifecycle", (event) => {
-        try {
-          const payload = parseLifecycleIngestResponse(event.payload);
-          setTasks((current) => updateFromIngest(current, payload));
-          setLastRealtime(Date.now());
-        } catch {
-          // Ignore non-lifecycle payloads.
+
+    async function subscribe() {
+      try {
+        const unlisten = await listen<unknown>(
+          "monitoring-lifecycle",
+          (event) => {
+            if (disposed) {
+              return;
+            }
+            try {
+              const payload = parseLifecycleIngestResponse(event.payload);
+              if (!payload.taskId.trim() || !payload.member.trim()) {
+                return;
+              }
+              const key = taskQueryKey(payload.taskId, payload.member);
+              queryClient.setQueryData<TrackedTask>(key, (previous) => {
+                if (!previous) {
+                  return {
+                    taskId: payload.taskId,
+                    member: payload.member,
+                    title: null,
+                    state: payload.currentState,
+                    updatedAtMs: payload.updatedAtMs,
+                    historyLen: 1,
+                    lastEventId: payload.eventKey,
+                  };
+                }
+                const nextHistoryLen =
+                  payload.decision === "duplicate"
+                    ? previous.historyLen
+                    : previous.historyLen + 1;
+                return {
+                  ...previous,
+                  state: payload.currentState,
+                  updatedAtMs: payload.updatedAtMs,
+                  historyLen: nextHistoryLen,
+                  lastEventId:
+                    payload.decision === "applied"
+                      ? payload.eventKey
+                      : previous.lastEventId,
+                };
+              });
+              setTrackedTargets((current) => {
+                const exists = current.some(
+                  (entry) =>
+                    entry.taskId === payload.taskId &&
+                    entry.member === payload.member,
+                );
+                if (exists) {
+                  return current;
+                }
+                return [
+                  ...current,
+                  {
+                    taskId: payload.taskId,
+                    member: payload.member,
+                    fallbackTitle: null,
+                  },
+                ];
+              });
+              setLastRealtime(Date.now());
+            } catch {
+              return;
+            }
+          },
+        );
+        if (disposed) {
+          unlisten();
+          return;
         }
-      });
-    };
+        detach = unlisten;
+      } catch {
+        return;
+      }
+    }
+
     void subscribe();
     return () => {
-      if (detach) {
-        detach();
-      }
+      disposed = true;
+      detach?.();
     };
-  }, []);
+  }, [queryClient]);
 
-  const onRegister = async () => {
-    setMessage(null);
-    try {
-      const snapshot = await taskRegisterDefinition({
-        taskId: taskIdInput.trim(),
-        member: memberInput.trim(),
-        title: titleInput.trim() || undefined,
+  const registerMutation = useMutation({
+    mutationFn: taskRegisterDefinition,
+    onSuccess: (snapshot) => {
+      const tracked = snapshotToTrackedTask(snapshot);
+      queryClient.setQueryData(
+        taskQueryKey(snapshot.taskId, snapshot.member),
+        tracked,
+      );
+      setTrackedTargets((current) => {
+        const index = current.findIndex(
+          (entry) =>
+            entry.taskId === snapshot.taskId &&
+            entry.member === snapshot.member,
+        );
+        if (index < 0) {
+          return [
+            ...current,
+            {
+              taskId: snapshot.taskId,
+              member: snapshot.member,
+              fallbackTitle: snapshot.title,
+            },
+          ];
+        }
+        return current.map((entry, idx) =>
+          idx === index ? { ...entry, fallbackTitle: snapshot.title } : entry,
+        );
       });
-      setTasks((current) => applySnapshot(current, snapshot));
       setMessage("registered");
-    } catch (error) {
+    },
+    onError: (error) => {
       setMessage(String(error));
-    }
-  };
+    },
+  });
 
-  const onTransition = async (task: TrackedTask, state: LifecycleState) => {
-    setMessage(null);
-    try {
-      const snapshot = await taskTransitionLifecycle({
-        taskId: task.taskId,
-        member: task.member,
-        state,
-        source: "ui_task_lifecycle_monitor",
-      });
-      setTasks((current) => applySnapshot(current, snapshot));
-      setMessage(`transitioned ${task.taskId}/${task.member} -> ${state}`);
-    } catch (error) {
+  const transitionMutation = useMutation({
+    mutationFn: taskTransitionLifecycle,
+    onSuccess: (snapshot) => {
+      queryClient.setQueryData(
+        taskQueryKey(snapshot.taskId, snapshot.member),
+        snapshotToTrackedTask(snapshot),
+      );
+      setMessage(
+        `transitioned ${snapshot.taskId}/${snapshot.member} -> ${snapshot.state ?? "queued"}`,
+      );
+    },
+    onError: (error) => {
       setMessage(String(error));
+    },
+  });
+
+  function handleRegister() {
+    setMessage(null);
+    registerMutation.mutate({
+      taskId: taskIdInput.trim(),
+      member: memberInput.trim(),
+      title: titleInput.trim() || undefined,
+    });
+  }
+
+  function handleRefresh() {
+    setMessage(null);
+    void queryClient.invalidateQueries({ queryKey: ["taskLifecycle"] });
+  }
+
+  function handleTransition(task: TrackedTask, state: LifecycleState) {
+    setMessage(null);
+    transitionMutation.mutate({
+      taskId: task.taskId,
+      member: task.member,
+      state,
+      source: "ui_task_lifecycle_monitor",
+    });
+  }
+
+  function handleStatusFilterChange(event: ChangeEvent<HTMLSelectElement>) {
+    const next = event.target.value;
+    if (isStatusFilter(next)) {
+      setStatusFilter(next);
     }
-  };
+  }
 
   const memberChoices = useMemo(() => {
     const members = Array.from(
@@ -419,14 +550,14 @@ export function TaskLifecycleRoute() {
               aria-label="task id"
               value={taskIdInput}
               onChange={(event) => setTaskIdInput(event.target.value)}
-              placeholder="CON-107"
+              placeholder="CON-101"
               className="rounded border border-[#2a2a2a] bg-[#111111] px-3 py-2 font-mono text-sm text-[#e5e5e5]"
             />
             <input
               aria-label="member"
               value={memberInput}
               onChange={(event) => setMemberInput(event.target.value)}
-              placeholder="MemberB"
+              placeholder="MemberA"
               className="rounded border border-[#2a2a2a] bg-[#111111] px-3 py-2 font-mono text-sm text-[#e5e5e5]"
             />
             <input
@@ -438,14 +569,15 @@ export function TaskLifecycleRoute() {
             />
             <button
               type="button"
-              onClick={() => void onRegister()}
-              className="rounded border border-[#22c55e] bg-[#0f2d1a] px-3 py-2 font-mono text-sm font-semibold text-[#22c55e]"
+              onClick={handleRegister}
+              disabled={registerMutation.isPending}
+              className="rounded border border-[#22c55e] bg-[#0f2d1a] px-3 py-2 font-mono text-sm font-semibold text-[#22c55e] disabled:opacity-50"
             >
               register
             </button>
             <button
               type="button"
-              onClick={() => void refresh()}
+              onClick={handleRefresh}
               className="rounded border border-[#3b82f6] bg-[#10213f] px-3 py-2 font-mono text-sm font-semibold text-[#60a5fa]"
             >
               refresh
@@ -466,9 +598,7 @@ export function TaskLifecycleRoute() {
                 <select
                   aria-label="status filter"
                   value={statusFilter}
-                  onChange={(event) =>
-                    setStatusFilter(event.target.value as UiState | "all")
-                  }
+                  onChange={handleStatusFilterChange}
                   className="ml-2 rounded border border-[#2a2a2a] bg-[#111111] px-2 py-1 text-xs text-[#e5e5e5]"
                 >
                   <option value="all">all</option>
@@ -549,7 +679,7 @@ export function TaskLifecycleRoute() {
                               <button
                                 key={state}
                                 type="button"
-                                onClick={() => void onTransition(task, state)}
+                                onClick={() => handleTransition(task, state)}
                                 className="rounded border border-[#2a2a2a] px-1.5 py-0.5 text-[10px] text-[#a3a3a3]"
                               >
                                 {state}
@@ -562,6 +692,13 @@ export function TaskLifecycleRoute() {
                   })}
                 </tbody>
               </table>
+              {filtered.length === 0 ? (
+                <div className="m-0 py-4 font-mono text-xs text-[#737373]">
+                  {tasks.length === 0
+                    ? "no tracked tasks yet"
+                    : "no tasks match active filters"}
+                </div>
+              ) : null}
             </div>
           </article>
 
@@ -594,7 +731,8 @@ export function TaskLifecycleRoute() {
                   </div>
                   <div className="m-0 mt-1 text-[11px] text-[#737373]">
                     elapsed: {formatElapsed(sla.elapsedMs)} / threshold{" "}
-                    {task.state === "sent" ? "60s" : "120s"}
+                    {task.state === "sent" ? "10m" : "20m"} (events:{" "}
+                    {task.historyLen})
                   </div>
                 </article>
               ))}
