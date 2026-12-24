@@ -7,19 +7,21 @@ import ts from "typescript";
 
 const repoRoot = process.cwd();
 const options = parseCliOptions(process.argv.slice(2));
-const rustCommandFile = options.rustFile
-  ? path.resolve(repoRoot, options.rustFile)
-  : path.join(repoRoot, "src-tauri/src/lib.rs");
+const rustFiles = options.rustFile
+  ? [path.resolve(repoRoot, options.rustFile)]
+  : listFiles(
+      path.resolve(repoRoot, options.rustDir ?? "src-tauri/src"),
+      /\.rs$/,
+    );
 const frontendFiles =
   options.frontendFiles.length > 0
     ? options.frontendFiles.map((file) => path.resolve(repoRoot, file))
-    : listFrontendFiles(
-        options.frontendDir
-          ? path.resolve(repoRoot, options.frontendDir)
-          : path.join(repoRoot, "src"),
+    : listFiles(
+        path.resolve(repoRoot, options.frontendDir ?? "src"),
+        /\.(ts|tsx)$/,
       );
 
-const rustContract = parseRustContract(rustCommandFile);
+const rustContract = parseRustContract(rustFiles);
 const invocations = collectInvocations(frontendFiles);
 const errors = [...rustContract.parseErrors];
 
@@ -84,12 +86,16 @@ console.log(
 
 function parseCliOptions(args) {
   let rustFile = null;
+  let rustDir = null;
   let frontendDir = null;
   const frontendFilesList = [];
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === "--rust-file" && i + 1 < args.length) {
       rustFile = args[i + 1];
+      i += 1;
+    } else if (arg === "--rust-dir" && i + 1 < args.length) {
+      rustDir = args[i + 1];
       i += 1;
     } else if (arg === "--frontend-dir" && i + 1 < args.length) {
       frontendDir = args[i + 1];
@@ -101,20 +107,21 @@ function parseCliOptions(args) {
   }
   return {
     rustFile,
+    rustDir,
     frontendDir,
     frontendFiles: frontendFilesList,
   };
 }
 
-function listFrontendFiles(dir) {
+function listFiles(dir, pattern) {
   const files = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const fullPath = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      files.push(...listFrontendFiles(fullPath));
+      files.push(...listFiles(fullPath, pattern));
       continue;
     }
-    if (entry.isFile() && /\.(ts|tsx)$/.test(entry.name)) {
+    if (entry.isFile() && pattern.test(entry.name)) {
       files.push(fullPath);
     }
   }
@@ -129,17 +136,16 @@ function toCamelCase(identifier) {
   return identifier.replace(/_([a-z0-9])/g, (_, ch) => ch.toUpperCase());
 }
 
-function parseRustContract(filePath) {
-  const rawSrc = fs.readFileSync(filePath, "utf8");
-  const src = stripRustComments(rawSrc);
+function parseRustContract(filePaths) {
+  const src = filePaths
+    .map((filePath) => stripRustComments(fs.readFileSync(filePath, "utf8")))
+    .join("\n");
   const parseErrors = [];
 
   const registeredCommands = new Set();
   const handlerMatch = src.match(/tauri::generate_handler!\s*\[([\s\S]*?)\]/);
   if (!handlerMatch) {
-    parseErrors.push(
-      `${path.relative(repoRoot, filePath)} missing tauri::generate_handler![...]`,
-    );
+    parseErrors.push("missing tauri::generate_handler![...]");
   } else {
     for (const entry of handlerMatch[1].split(",")) {
       const cleaned = entry.trim();
@@ -155,7 +161,7 @@ function parseRustContract(filePath) {
 
   const commands = new Map();
   const commandRegex =
-    /#\[tauri::command\]\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([\s\S]*?)\)\s*(?:->[\s\S]*?)?\{/g;
+    /#\[tauri::command\]\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([\s\S]*?)\)\s*(?:->[\s\S]*?)?\{/g;
   for (const match of src.matchAll(commandRegex)) {
     const commandName = match[1];
     const paramsText = match[2];
@@ -169,6 +175,11 @@ function parseRustContract(filePath) {
   const structs = new Map();
   const structRegex =
     /((?:\s*#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([\s\S]*?)\}/g;
+  for (const command of registeredCommands) {
+    if (!commands.has(command)) {
+      parseErrors.push(`registered command ${command} has no definition`);
+    }
+  }
   for (const match of src.matchAll(structRegex)) {
     const attrsText = match[1] ?? "";
     const structName = match[2];

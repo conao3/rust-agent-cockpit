@@ -56,8 +56,42 @@
             apple-sdk_14
             openssl
           ];
+
+          rustPlatform = pkgs.makeRustPlatform {
+            cargo = pkgs.rustToolchain;
+            rustc = pkgs.rustToolchain;
+          };
         in
         {
+          checks = {
+            cargo-test = rustPlatform.buildRustPackage {
+              name = "agent-cockpit-cargo-test";
+              src = lib.fileset.toSource {
+                root = ./.;
+                fileset = lib.fileset.unions [
+                  ./src-tauri
+                  ./formal
+                ];
+              };
+              sourceRoot = "source/src-tauri";
+              cargoLock.lockFile = ./src-tauri/Cargo.lock;
+              nativeBuildInputs = [ pkgs.pkg-config ];
+              buildInputs = if pkgs.stdenv.hostPlatform.isLinux then linuxBuildInputs else darwinBuildInputs;
+              nativeCheckInputs = [ pkgs.git ];
+              dontBuild = true;
+              checkType = "debug";
+              installPhase = "touch $out";
+            };
+
+            task-lifecycle-model =
+              pkgs.runCommand "task-lifecycle-model" { nativeBuildInputs = [ pkgs.lean4 ]; }
+                ''
+                  lean --run ${./formal/TaskLifecycle.lean} > transitions.tsv
+                  diff ${./formal/task-lifecycle-transitions.tsv} transitions.tsv
+                  touch $out
+                '';
+          };
+
           devShells.default = pkgs.mkShell {
             packages = with pkgs; [
               rustToolchain

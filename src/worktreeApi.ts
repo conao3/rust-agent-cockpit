@@ -5,8 +5,16 @@ type WorktreeCreateRequest = {
   branch: string;
   basedir: string;
   hook?: string;
-  deletehook?: string;
   copyignored?: boolean;
+};
+
+type WorktreeOpenRequest = WorktreeCreateRequest & {
+  deletehook?: string;
+};
+
+type WorktreeCloseRequest = {
+  branch: string;
+  basedir: string;
 };
 
 type WorktreeDeleteRequest = {
@@ -29,7 +37,7 @@ type WorktreeLifecycleResponse = {
   opened: boolean;
 };
 
-type WorktreeDeleteResponse = {
+type WorktreeRemovalResponse = {
   branch: string;
   worktreeDir: string;
   title: string;
@@ -60,7 +68,7 @@ function parseLifecycle(payload: unknown): WorktreeLifecycleResponse {
   };
 }
 
-function parseDelete(payload: unknown): WorktreeDeleteResponse {
+function parseRemoval(payload: unknown): WorktreeRemovalResponse {
   const record = asRecord(payload, "root");
   return {
     branch: asString(record.branch, "root.branch"),
@@ -90,11 +98,25 @@ export async function worktreeCreate(
   return parseLifecycle(payload);
 }
 
+export async function worktreeOpen(
+  req: WorktreeOpenRequest,
+): Promise<WorktreeLifecycleResponse> {
+  const payload = await invoke<unknown>("worktree_open", { req });
+  return parseLifecycle(payload);
+}
+
+export async function worktreeClose(
+  req: WorktreeCloseRequest,
+): Promise<WorktreeRemovalResponse> {
+  const payload = await invoke<unknown>("worktree_close", { req });
+  return parseRemoval(payload);
+}
+
 export async function worktreeDelete(
   req: WorktreeDeleteRequest,
-): Promise<WorktreeDeleteResponse> {
+): Promise<WorktreeRemovalResponse> {
   const payload = await invoke<unknown>("worktree_delete", { req });
-  return parseDelete(payload);
+  return parseRemoval(payload);
 }
 
 export async function worktreeList(

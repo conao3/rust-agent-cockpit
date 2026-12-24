@@ -14,6 +14,7 @@ make fmt                     # nix fmt (check mode: nix fmt -- --ci)
 pnpm check:invoke-contract   # verify frontend invoke() calls match Rust tauri::generate_handler! and camelCase request fields
 pnpm check:agents-contract   # verify orchestration role contracts under src/instructions/
 pnpm check:forbidden-chars   # reject U+30FB, U+00B7, and U+2014 in tracked text/source files
+nix flake check              # treefmt + cargo test + Lean model against its transition table
 ```
 
 ## Directory Responsibilities
@@ -24,8 +25,20 @@ pnpm check:forbidden-chars   # reject U+30FB, U+00B7, and U+2014 in tracked text
   - `src/*Api.ts`: typed Tauri IPC client wrappers validated with `src/parse.ts`
   - `src/instructions/`: role-specific multi-agent orchestration contracts (`AGENTS.leader.md`, `AGENTS.member.md`, `AGENTS.orchestrator.md`)
 - `src-tauri/`: Rust + Tauri 2 desktop backend
-  - `src-tauri/src/lib.rs`: PTY manager (`portable-pty`), Git worktree lifecycle, per-worktree Claude Code hooks, JSONL monitoring runner, task lifecycle state machine, and Tauri IPC commands
+  - `lib.rs`: app setup, event wiring, and command registration
+  - `commands.rs`: Tauri IPC commands
+  - `cockpit_root.rs`: project root, resolved once at startup and held in `tauri::State`
+  - `cockpit.rs`: cockpit documents (nodes, directed edges)
+  - `agent_settings.rs`: agent settings of a cockpit and agent command parsing
+  - `launch.rs`: what a node runs, resolved from saved state
+  - `pty.rs`: PTY sessions (`portable-pty`) and node activity
+  - `messaging.rs`: message queue between nodes ([docs/messaging.md](docs/messaging.md))
+  - `worktree.rs`: Git worktree lifecycle and managed directory checks
+  - `claude_hooks.rs`: per-worktree Claude Code hooks
+  - `monitoring/`: JSONL runner, event parser, log writer, and task lifecycle state machine
+  - `fsutil.rs`, `test_support.rs`: shared helpers
   - `src-tauri/tauri.conf.json`: window dimensions (`1440x900`, min `960x640`) and WebView Content Security Policy
+- `formal/`: Lean 4 model of the task lifecycle and the transition table it generates
 - `scripts/`: static contract and text hygiene guards (`*.mjs`)
 - `docs/`: design specifications (`docs/design-pencil.md`, `docs/design-pencil.pen`) and operational notes
 
@@ -43,6 +56,9 @@ pnpm check:forbidden-chars   # reject U+30FB, U+00B7, and U+2014 in tracked text
 
 - Format with `rustfmt` and keep `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` clean.
 - Every `#[tauri::command]` registered in `tauri::generate_handler![...]` must accept a `req` request struct annotated with `#[serde(rename_all = "camelCase")]` and stay synchronized with `pnpm check:invoke-contract`.
+- Never accept a command line or an unrestricted directory from the frontend: `pty_create` names a node, and `launch.rs` resolves what it runs.
+- Get the project directory from `CockpitRoot`, never from `std::env::current_dir()`.
+- Change lifecycle transitions in `formal/TaskLifecycle.lean` first, then regenerate the table that the Rust tests read: `lean --run formal/TaskLifecycle.lean > formal/task-lifecycle-transitions.tsv`.
 - Recover poisoned `Mutex` guards via `lock_unpoisoned`, write state/config files atomically via temporary file + rename, and clean up temporary test directories via RAII guards.
 
 ## Text Hygiene and Git Conventions

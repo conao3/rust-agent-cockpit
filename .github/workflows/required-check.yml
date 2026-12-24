@@ -1,4 +1,4 @@
-name: required-frontend-check
+name: required-check
 
 on:
   pull_request:

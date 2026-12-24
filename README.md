@@ -2,7 +2,7 @@
 
 <p align="center"><strong>Run several AI agents as a team, each in its own terminal</strong></p>
 
-<p align="center"><a href="https://github.com/conao3/rust-agent-cockpit/actions/workflows/required-frontend-check.yml"><img src="https://github.com/conao3/rust-agent-cockpit/actions/workflows/required-frontend-check.yml/badge.svg?branch=master" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-agent-cockpit" alt="License"></a> <a href="https://github.com/conao3/rust-agent-cockpit/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-agent-cockpit?style=flat" alt="GitHub stars"></a></p>
+<p align="center"><a href="https://github.com/conao3/rust-agent-cockpit/actions/workflows/required-check.yml"><img src="https://github.com/conao3/rust-agent-cockpit/actions/workflows/required-check.yml/badge.svg?branch=master" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-agent-cockpit" alt="License"></a> <a href="https://github.com/conao3/rust-agent-cockpit/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-agent-cockpit?style=flat" alt="GitHub stars"></a></p>
 
 <p align="center"><a href="#quick-start">Quick Start</a> | <a href="#before-and-after">Before and After</a> | <a href="#architecture">Architecture</a> | <a href="#development-setup">Development Setup</a></p>
 
@@ -40,7 +40,9 @@ After (agent-cockpit)
 
 The screenshots in this README show placeholder data.
 
-Click an agent node on the React Flow canvas to attach an embedded `xterm.js` PTY session (`pty_create`, `pty_write`, `pty_resize`, `pty_close`).
+Press "terminal" on a node to open its embedded `xterm.js` session. Collapsing the node or leaving the screen keeps the process running; "terminate" ends it. The border colour of a node shows whether its agent is waiting for input, running, in error, or exited.
+
+Nodes, their agents, and the directed edges between them are edited on the canvas and saved with the cockpit.
 
 ![Leader node expanded into a terminal](images/terminal.png)
 
@@ -48,7 +50,7 @@ The cockpit list (`/`) manages saved cockpit entries under `.agent-cockpit/cockp
 
 ![Cockpit list with search, create, open and delete](images/cockpits.png)
 
-Agent settings (`/agent-cockpit/:cockpit_id/settings`) edits agent runtime profiles persisted to `.agent-cockpit/agent-settings.toml`.
+Agent settings (`/agent-cockpit/:cockpit_id/settings`) edits agent runtime profiles persisted to `.agent-cockpit/cockpits/<cockpit_id>/agent-settings.toml`.
 
 ![Agent settings form](images/settings.png)
 
@@ -59,15 +61,20 @@ Frontend (React 19 + TypeScript + Vite)
   - TanStack Router multi-screen cockpit shell (src/router.tsx)
   - TanStack Query state synchronization (src/routes/, src/components/)
   - React Flow agent graph + xterm.js PTY nodes (src/App.tsx, src/components/AgentNode.tsx)
+  - Messages between agents (src/routes/MessagesRoute.tsx)
+  - Worktree manager (src/routes/WorktreeManagerRoute.tsx)
+  - Project picker (src/components/ProjectGate.tsx)
   - Task lifecycle & 10m/20m SLA monitor (src/routes/TaskLifecycleRoute.tsx)
   - Agent TOML profile editor (src/components/AgentSettingsPanel.tsx)
 
 Backend (Rust + Tauri 2)
-  - PTY session lifecycle & UTF-8 stream decoder (portable-pty)
+  - Project root resolved once at startup
+  - PTY sessions that run only the saved agent command of a node, inside the project or its worktrees (portable-pty)
   - Git worktree manager with branch/path validation and copyignored filtering
   - Per-worktree Claude Code hook installer (.claude/settings.json + cockpit-monitor.sh)
   - JSONL monitoring runner with persisted byte offsets and bounded dedupe caches
-  - Comment routing & task lifecycle state machine
+  - Message queue with edge authorization, input-wait hold and disk persistence
+  - Task lifecycle state machine, checked against a Lean 4 model (formal/)
 ```
 
 ## Tech Stack
@@ -85,23 +92,36 @@ Backend (Rust + Tauri 2)
 
 `agent-cockpit` monitors agent activity through worktree-local **Claude Code hooks** without touching `~/.claude/settings.json`:
 
-1. When a PTY or worktree hook setup runs with a `taskId` and `member`, `agent-cockpit` writes `.claude/hooks/cockpit-monitor.sh` (`0755`) and `.claude/settings.json` inside that worktree directory (preserving any non-cockpit hooks already present).
+1. When a terminal starts for a node with an agent or a task id, `agent-cockpit` writes `.claude/hooks/cockpit-monitor.sh` (`0755`) and `.claude/settings.json` inside that worktree directory (preserving any non-cockpit hooks already present).
 2. Each hook invocation validates its arguments (`[A-Za-z0-9._-]`) and appends a JSONL event line (`>>`) to `logs/codex/<task_id>/claude-hooks.jsonl`.
-3. The backend monitoring runner tails `logs/codex/**/*.jsonl` using persisted byte offsets and emits `monitoring-lifecycle` and `monitoring-hook` Tauri events to the UI.
+3. The backend monitoring runner tails `logs/codex/**/*.jsonl` using persisted byte offsets and emits `monitoring-lifecycle` and `monitoring-hook` Tauri events to the UI. It is on by default; `COCKPIT_MONITORING_IGNORE_LOGS_DIR=true` turns it off.
 
 ### Configured Claude Hook Events (`CLAUDE_HOOK_SPECS`)
 
 | Claude Hook Event    | Emitted Hook State | Hook Activity Kind | Lifecycle State |
 | -------------------- | ------------------ | ------------------ | --------------- |
+| `SessionStart`       | `human_turn`       | `input_wait`       | `ack`           |
+| `UserPromptSubmit`   | `tool_running`     | `tool_running`     | `in_progress`   |
 | `Stop`               | `human_turn`       | `input_wait`       | `ack`           |
 | `PreToolUse`         | `tool_running`     | `tool_running`     | `in_progress`   |
 | `PostToolUse`        | `tool_running`     | `tool_running`     | `in_progress`   |
 | `TaskCompleted`      | `done`             | `completed`        | `done`          |
 | `PostToolUseFailure` | `failed`           | `error`            | `failed`        |
 
-## Agent Comment Routing
+## Agent Messages
 
-`agent-cockpit` exposes Tauri IPC commands (`linear_ingest_webhook_comment` and `linear_ingest_poll_comments`, accessible from `/agent-cockpit/:cockpit_id/inbox`) that normalize `@Member` mentions, suppress duplicate comment keys, and write routed payloads into the active PTY session registered for `(taskId, member)`. No external HTTP webhook listener or background Linear API polling client is started automatically in the current build.
+Agents send each other messages with `"$COCKPIT_SEND" <node-id> <message>`, and people send them from `/agent-cockpit/:cockpit_id/messages`. A message needs a directed edge from sender to receiver and is held until the receiver waits for input. See [docs/messaging.md](docs/messaging.md).
+
+## Project Selection
+
+The project is decided once at startup, in this order:
+
+1. `COCKPIT_ROOT` (`make dev` sets it to this repository unless it is already set)
+2. `--cockpit-root <dir>`
+3. the last opened project
+4. the project picker in the app
+
+A path inside a Git repository resolves to the top level of that repository. Changing the project takes effect at the next start.
 
 ## Worktree Management
 
@@ -145,6 +165,7 @@ make clean      # remove node_modules, dist, and Cargo build artifacts
 pnpm check:agents-contract
 pnpm check:invoke-contract
 pnpm check:forbidden-chars
+nix flake check   # treefmt, cargo test, and the Lean model of the task lifecycle
 ```
 
 Contributor and coding-agent rules live in [AGENTS.md](AGENTS.md).

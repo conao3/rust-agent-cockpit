@@ -94,6 +94,8 @@ describe("CockpitListRoute", () => {
         cwd: "/tmp/alpha-desk",
         taskId: "CON-101",
         member: "MemberA",
+        nodes: [],
+        edges: [],
       },
       {
         id: "beta-desk",
@@ -101,6 +103,8 @@ describe("CockpitListRoute", () => {
         cwd: "/tmp/beta-desk",
         taskId: null,
         member: null,
+        nodes: [],
+        edges: [],
       },
     ];
 
@@ -110,8 +114,9 @@ describe("CockpitListRoute", () => {
       }
       if (cmd === "cockpit_create") {
         const req = (args as { req: { cockpit: (typeof rows)[number] } }).req;
-        rows = [...rows, req.cockpit];
-        return structuredClone(req.cockpit);
+        const created = { ...req.cockpit, nodes: [], edges: [] };
+        rows = [...rows, created];
+        return structuredClone(created);
       }
       if (cmd === "cockpit_delete") {
         const req = (args as { req: { id: string } }).req;
@@ -196,11 +201,11 @@ describe("CockpitListRoute", () => {
   it("preserves active $cockpit_id in RootLayout header navigation links and falls back to default on root", async () => {
     mocks.invoke.mockResolvedValue([]);
 
-    const scopedView = renderApp("/agent-cockpit/team-alpha/inbox");
+    const scopedView = renderApp("/agent-cockpit/team-alpha/messages");
     await screen.findByText("Cockpit: team-alpha");
 
     const nav = screen.getByRole("navigation", { name: "primary" });
-    for (const label of ["settings", "tasks", "inbox", "worktrees"]) {
+    for (const label of ["settings", "tasks", "messages", "worktrees"]) {
       const link = within(nav).getByRole("link", { name: label });
       expect(link.getAttribute("href")).toBe(
         `/agent-cockpit/team-alpha/${label}`,

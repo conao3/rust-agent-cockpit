@@ -26,6 +26,12 @@ All messages to Leader must use:
 @Leader: <message>
 ```
 
+In a terminal started by agent-cockpit, also deliver the line to the Leader node when an edge allows it (see `docs/messaging.md`):
+
+```bash
+"$COCKPIT_SEND" <leader-node-id> "@Leader: <message>"
+```
+
 Required lifecycle messages:
 
 - start ACK: `@Leader: ACK <task-id> start`

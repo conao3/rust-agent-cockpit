@@ -6,6 +6,11 @@ type PayloadParser = {
   asStringOrNull: (value: unknown, path: string) => string | null;
   asBoolean: (value: unknown, path: string) => boolean;
   asNumber: (value: unknown, path: string) => number;
+  asOneOf: <const T extends string>(
+    value: unknown,
+    options: readonly T[],
+    path: string,
+  ) => T;
 };
 
 export function createPayloadParser(contextLabel: string): PayloadParser {
@@ -55,6 +60,18 @@ export function createPayloadParser(contextLabel: string): PayloadParser {
     return value;
   }
 
+  function asOneOf<const T extends string>(
+    value: unknown,
+    options: readonly T[],
+    path: string,
+  ): T {
+    const match = options.find((option) => option === value);
+    if (match === undefined) {
+      return fail(`${path} must be one of ${options.join(", ")}`);
+    }
+    return match;
+  }
+
   return {
     fail,
     asRecord,
@@ -63,5 +80,6 @@ export function createPayloadParser(contextLabel: string): PayloadParser {
     asStringOrNull,
     asBoolean,
     asNumber,
+    asOneOf,
   };
 }

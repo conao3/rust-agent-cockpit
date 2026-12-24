@@ -4,3 +4,6 @@
 /src-tauri/target
 /logs
 /src-tauri/logs
+/.agent-cockpit/bin
+/.agent-cockpit/cockpits/*/messages.json
+/.agent-cockpit/cockpits/*/outbox

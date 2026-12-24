@@ -1,9 +1,9 @@
 import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { type CockpitDocument } from "../cockpitApi";
+import { type NewCockpitDocument } from "../cockpitApi";
 import { buildNewCockpitDocument, filterCockpits } from "./cockpitListModel";
 
-const cockpitArb: fc.Arbitrary<CockpitDocument> = fc.record({
+const cockpitArb: fc.Arbitrary<NewCockpitDocument> = fc.record({
   id: fc.stringMatching(/^[A-Za-z0-9._-]{1,24}$/),
   title: fc.string({ minLength: 1, maxLength: 40 }),
   cwd: fc.string({ minLength: 1, maxLength: 40 }),
@@ -21,7 +21,7 @@ describe("cockpitListModel", () => {
     expect(second.id).toMatch(/^cockpit-20260307101112345-[a-z0-9]{8}$/);
     expect(first.id).not.toBe(second.id);
     expect(first.title).toContain("2026");
-    expect(first.cwd).toBe(`.wt/${first.id}`);
+    expect(first.cwd).toBe(".");
     expect(first.taskId).toBeNull();
     expect(first.member).toBeNull();
   });

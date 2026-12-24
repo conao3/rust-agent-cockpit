@@ -74,6 +74,7 @@ Leader must:
 - reinject on stall (same owner first)
 - avoid duplicate assignment for same `task_id`
 - recover via direct member-pane actions
+- in a terminal started by agent-cockpit, send to a member along an edge with `"$COCKPIT_SEND" <node-id> "<message>"`; the message is held until the member waits for input
 
 Visible run hygiene (`agent-cockpit-team`):
 

@@ -4,7 +4,7 @@ install:
 
 .PHONY: dev
 dev: install
-	pnpm tauri dev
+	COCKPIT_ROOT="$${COCKPIT_ROOT:-$(CURDIR)}" pnpm tauri dev
 
 .PHONY: dev-web
 dev-web: install

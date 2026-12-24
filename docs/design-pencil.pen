@@ -5270,7 +5270,7 @@
       "id": "h9vzk",
       "x": 1540,
       "y": 1000,
-      "name": "SCR-140 Linear Inbox",
+      "name": "SCR-140 Messages",
       "clip": true,
       "width": 1440,
       "height": 900,
@@ -5303,7 +5303,7 @@
                   "id": "dyyud",
                   "name": "brand",
                   "fill": "#22C55E",
-                  "content": "> agent_cockpit // linear_inbox",
+                  "content": "> agent_cockpit // messages",
                   "fontFamily": "JetBrains Mono",
                   "fontSize": 14,
                   "fontWeight": "600"
@@ -5330,7 +5330,7 @@
                   "id": "okfYU",
                   "name": "statusText",
                   "fill": "#737373",
-                  "content": "inbox_active",
+                  "content": "messages_active",
                   "fontFamily": "JetBrains Mono",
                   "fontSize": 11,
                   "fontWeight": "normal"
@@ -5375,7 +5375,7 @@
                   "id": "xWHhN",
                   "name": "titleText",
                   "fill": "#E5E5E5",
-                  "content": "linear_message_routing",
+                  "content": "agent_messages",
                   "fontFamily": "JetBrains Mono",
                   "fontSize": 32,
                   "fontWeight": "600"
@@ -5385,7 +5385,7 @@
                   "id": "4IkUd",
                   "name": "subtitleText",
                   "fill": "#737373",
-                  "content": "// observe and debug Linear-based message delivery across agents",
+                  "content": "// send and follow messages along the edges of the graph",
                   "fontFamily": "JetBrains Mono",
                   "fontSize": 13,
                   "fontWeight": "normal"
@@ -7575,7 +7575,7 @@
                       "fill": "#E5E5E5",
                       "textGrowth": "fixed-width",
                       "width": 240,
-                      "content": "feat/con-98-linear-routing",
+                      "content": "feat/con-98-message-routing",
                       "fontFamily": "JetBrains Mono",
                       "fontSize": 12,
                       "fontWeight": "500"
@@ -10070,7 +10070,7 @@
           "id": "i6XTG",
           "name": "url",
           "fill": "#A3A3A3",
-          "content": "/agent-cockpit/:cockpit_id/inbox",
+          "content": "/agent-cockpit/:cockpit_id/messages",
           "fontFamily": "JetBrains Mono",
           "fontSize": 11,
           "fontWeight": "normal"
@@ -10080,7 +10080,7 @@
           "id": "93naF",
           "name": "note",
           "fill": "#525252",
-          "content": "— linear message routing",
+          "content": ": messages between agents",
           "fontFamily": "JetBrains Mono",
           "fontSize": 11,
           "fontWeight": "normal"

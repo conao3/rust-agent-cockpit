@@ -1,204 +1,65 @@
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { Handle, Position, type NodeProps, useReactFlow } from "reactflow";
-import { FitAddon } from "@xterm/addon-fit";
-import { Terminal } from "xterm";
-import "xterm/css/xterm.css";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { CockpitNode } from "../cockpitApi";
+import { useCockpitSession } from "../cockpitSession";
 import { usePtyMutations } from "../hooks/usePtyMutations";
+import type { NodeActivityState } from "../nodeActivityApi";
+import { EmbeddedTerminal } from "./EmbeddedTerminal";
 
-type PtyOutputPayload =
-  | string
-  | {
-      id?: string | number;
-      ptyId?: string | number;
-      data?: string;
-      output?: string;
-    };
-
-function normalizePtyId(id: string | number | null | undefined): string | null {
-  if (id === null || id === undefined) {
-    return null;
-  }
-  return String(id);
-}
-
-export type AgentNodeData = {
-  label: string;
-  role: "leader" | "member";
-  status: "online" | "idle" | "error";
-  expanded?: boolean;
-  cwd?: string;
-  taskId?: string;
-  member?: string;
+export type AgentNodeData = Omit<CockpitNode, "id" | "position"> & {
+  expanded: boolean;
 };
 
-const statusColors = {
-  online: "bg-emerald-400",
-  idle: "bg-slate-500",
-  error: "bg-red-400",
+const activityStyles = {
+  input_wait: {
+    label: "waiting for input",
+    border: "border-amber-400",
+    dot: "bg-amber-400",
+  },
+  running: {
+    label: "running",
+    border: "border-emerald-400",
+    dot: "bg-emerald-400",
+  },
+  error: { label: "error", border: "border-red-500", dot: "bg-red-500" },
+  exited: {
+    label: "process exited",
+    border: "border-violet-400",
+    dot: "bg-violet-400",
+  },
+} as const satisfies Record<
+  NodeActivityState,
+  { label: string; border: string; dot: string }
+>;
+
+const notStartedStyle = {
+  label: "not started",
+  border: "border-slate-600",
+  dot: "bg-slate-500",
 } as const;
 
-const roleBorderColors = {
-  leader: "border-emerald-500",
-  member: "border-slate-600",
-} as const;
+const nodeButtonClass =
+  "nodrag rounded border border-slate-600 px-2 py-0.5 text-[10px] text-slate-200 hover:border-cyan-300 hover:text-cyan-100";
 
-function EmbeddedTerminal({
-  cwd,
-  taskId,
-  member,
-}: {
-  cwd?: string;
-  taskId?: string;
-  member?: string;
-}) {
-  const hostRef = useRef<HTMLDivElement | null>(null);
-  const [status, setStatus] = useState("Opening terminal…");
-  const { createPty, writePty, resizePty, closePty } = usePtyMutations();
+export function AgentNode({
+  id,
+  data,
+  selected,
+  isConnectable,
+}: NodeProps<AgentNodeData>) {
+  const { setNodes } = useReactFlow<AgentNodeData>();
+  const { activities, launch } = useCockpitSession();
+  const { closePty } = usePtyMutations();
+  const [opened, setOpened] = useState(data.expanded);
+  const [generation, setGeneration] = useState(0);
+  const [terminateError, setTerminateError] = useState<string | null>(null);
 
-  useEffect(() => {
-    const host = hostRef.current;
-    if (!host) {
-      return;
-    }
-
-    const terminal = new Terminal({
-      convertEol: true,
-      cursorBlink: true,
-      scrollback: 1000,
-      fontFamily: "'Source Code Pro Variable', 'Source Code Pro', monospace",
-      fontSize: 13,
-      theme: {
-        background: "#0a0a0a",
-        foreground: "#e5e5e5",
-      },
-    });
-    const fitAddon = new FitAddon();
-    terminal.loadAddon(fitAddon);
-    terminal.open(host);
-    fitAddon.fit();
-    terminal.focus();
-
-    let disposed = false;
-    let ptyId: string | null = null;
-    let detachEvent: UnlistenFn | undefined;
-    const pendingOutput: { id: string; data: string }[] = [];
-    setStatus("Opening terminal…");
-    const detachInput = terminal.onData((input) => {
-      const id = ptyId;
-      if (!id) {
-        return;
-      }
-      writePty({ id, data: input }).catch((error) => {
-        if (!disposed)
-          terminal.writeln(`\r\n[pty_write error] ${String(error)}`);
-      });
-    });
-
-    function sendResize() {
-      const id = ptyId;
-      if (!id) {
-        return;
-      }
-      resizePty({ id, cols: terminal.cols, rows: terminal.rows }).catch(
-        (error) => {
-          if (!disposed)
-            terminal.writeln(`\r\n[pty_resize error] ${String(error)}`);
-        },
-      );
-    }
-
-    const observer = new ResizeObserver(() => {
-      fitAddon.fit();
-      sendResize();
-    });
-    observer.observe(host);
-
-    function close(id: string) {
-      void closePty({ id }).catch((error) => {
-        console.error("Could not close terminal", error);
-      });
-    }
-
-    async function bootstrap() {
-      try {
-        const unlisten = await listen<PtyOutputPayload>(
-          "pty-output",
-          ({ payload }) => {
-            if (disposed || !payload || typeof payload === "string") return;
-            const id = normalizePtyId(payload.ptyId ?? payload.id);
-            const data = payload.data ?? payload.output;
-            if (id === null || !data) return;
-            if (ptyId === null) {
-              pendingOutput.push({ id, data: data.slice(-8192) });
-              if (pendingOutput.length > 64) pendingOutput.shift();
-            } else if (id === ptyId) {
-              terminal.write(data);
-            }
-          },
-        );
-        if (disposed) {
-          unlisten();
-          return;
-        }
-        detachEvent = unlisten;
-
-        const { id } = await createPty({
-          cols: terminal.cols,
-          rows: terminal.rows,
-          cwd,
-          taskId,
-          member,
-        });
-        if (disposed) {
-          close(id);
-          return;
-        }
-        ptyId = id;
-        for (const chunk of pendingOutput) {
-          if (chunk.id === id) terminal.write(chunk.data);
-        }
-        pendingOutput.length = 0;
-        setStatus("Terminal attached");
-        sendResize();
-      } catch (error) {
-        pendingOutput.length = 0;
-        detachEvent?.();
-        detachEvent = undefined;
-        if (!disposed) {
-          setStatus("Could not attach terminal");
-          terminal.writeln(`\r\n[terminal startup error] ${String(error)}`);
-        }
-      }
-    }
-
-    bootstrap();
-
-    return () => {
-      disposed = true;
-      observer.disconnect();
-      detachInput.dispose();
-      detachEvent?.();
-      pendingOutput.length = 0;
-      if (ptyId !== null) close(ptyId);
-      terminal.dispose();
-    };
-  }, [cwd, taskId, member, createPty, writePty, resizePty, closePty]);
-
-  return (
-    <div className="nodrag nowheel nopan">
-      <div role="status" className="px-3 py-1 text-xs text-slate-400">
-        {status}
-      </div>
-      <div ref={hostRef} className="h-[300px] w-[600px]" />
-    </div>
-  );
-}
-
-export function AgentNode({ id, data }: NodeProps<AgentNodeData>) {
-  const { setNodes } = useReactFlow();
+  const activity = activities.find((entry) => entry.nodeId === id);
+  const style = activity ? activityStyles[activity.state] : notStartedStyle;
+  const override = launch?.nodeId === id ? launch : null;
 
   function toggle() {
+    setOpened(true);
     setNodes((nodes) =>
       nodes.map((node) =>
         node.id === id
@@ -212,61 +73,85 @@ export function AgentNode({ id, data }: NodeProps<AgentNodeData>) {
     );
   }
 
-  if (data.expanded) {
-    return (
-      <div
-        className={`flex flex-col overflow-hidden rounded-lg border ${roleBorderColors[data.role]} bg-[#0a0a0a] shadow-lg`}
-      >
-        <Handle
-          type="target"
-          position={Position.Top}
-          className="!bg-slate-500"
-        />
-        <div
-          className="agent-drag-handle flex cursor-grab items-center justify-between border-b border-slate-700 px-3 py-1.5"
-          onClick={toggle}
-        >
-          <div className="flex items-center gap-2">
-            <div
-              className={`h-2 w-2 rounded-full ${statusColors[data.status]}`}
-            />
-            <span className="text-xs font-semibold text-slate-200">
-              {data.label}
-            </span>
-            <span className="text-[10px] text-slate-500">{data.role}</span>
-          </div>
-          <span className="text-[10px] text-slate-400">click to collapse</span>
-        </div>
-        <EmbeddedTerminal
-          cwd={data.cwd}
-          taskId={data.taskId}
-          member={data.member}
-        />
-        <Handle
-          type="source"
-          position={Position.Bottom}
-          className="!bg-slate-500"
-        />
-      </div>
-    );
+  function terminate(ptyId: string) {
+    setTerminateError(null);
+    closePty({ id: ptyId }).catch((error) => {
+      setTerminateError(String(error));
+    });
   }
 
   return (
     <div
-      className={`cursor-pointer rounded-lg border ${roleBorderColors[data.role]} bg-slate-950/90 px-4 py-3 shadow-lg`}
-      onClick={toggle}
+      data-testid={`agent-node-${id}`}
+      className={`flex flex-col overflow-hidden rounded-lg border-2 ${style.border} bg-slate-950 shadow-lg ${selected ? "ring-2 ring-cyan-300/60" : ""}`}
     >
-      <Handle type="target" position={Position.Top} className="!bg-slate-500" />
-      <div className="flex items-center gap-2">
-        <div className={`h-2 w-2 rounded-full ${statusColors[data.status]}`} />
-        <span className="text-sm font-semibold text-slate-100">
-          {data.label}
-        </span>
+      <Handle
+        type="target"
+        position={Position.Top}
+        isConnectable={isConnectable}
+        className="!bg-slate-500"
+      />
+      <div className="agent-drag-handle flex cursor-grab items-center justify-between gap-4 px-3 py-2">
+        <div className="flex items-center gap-2">
+          <div className={`h-2 w-2 rounded-full ${style.dot}`} />
+          <div>
+            <div className="text-sm font-semibold text-slate-100">
+              {data.label}
+            </div>
+            <div className="text-[11px] text-slate-400">
+              {data.role} / {data.agentId ?? "shell"} / {style.label}
+            </div>
+          </div>
+        </div>
+        <div className="flex gap-1">
+          {opened && activity?.ended ? (
+            <button
+              type="button"
+              className={nodeButtonClass}
+              onClick={() => setGeneration((current) => current + 1)}
+            >
+              restart
+            </button>
+          ) : null}
+          {activity && !activity.ended ? (
+            <button
+              type="button"
+              className={nodeButtonClass}
+              onClick={() => terminate(activity.ptyId)}
+            >
+              terminate
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className={nodeButtonClass}
+            aria-expanded={data.expanded}
+            onClick={toggle}
+          >
+            {data.expanded ? "collapse" : "terminal"}
+          </button>
+        </div>
       </div>
-      <div className="mt-0.5 text-[11px] text-slate-400">{data.role}</div>
+      {terminateError ? (
+        <div role="alert" className="px-3 pb-2 text-xs text-rose-300">
+          {terminateError}
+        </div>
+      ) : null}
+      {opened ? (
+        <div className={data.expanded ? "bg-[#0a0a0a]" : "hidden"}>
+          <EmbeddedTerminal
+            key={generation}
+            nodeId={id}
+            cwd={override?.cwd}
+            taskId={override?.taskId}
+            member={override?.member}
+          />
+        </div>
+      ) : null}
       <Handle
         type="source"
         position={Position.Bottom}
+        isConnectable={isConnectable}
         className="!bg-slate-500"
       />
     </div>

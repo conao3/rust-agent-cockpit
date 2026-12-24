@@ -212,8 +212,8 @@ export function AgentSettingsPanel({ cockpitId }: AgentSettingsPanelProps) {
               Agent Settings
             </h2>
             <div className="m-0 text-sm text-slate-400">
-              Edit runtime profiles and save to
-              .agent-cockpit/agent-settings.toml.
+              Edit the agents that nodes of this cockpit can run. Saved to
+              .agent-cockpit/cockpits/{cockpitId}/agent-settings.toml.
             </div>
           </div>
           <div className="flex flex-wrap gap-2">

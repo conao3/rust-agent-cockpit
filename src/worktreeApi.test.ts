@@ -1,9 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  worktreeClose,
   worktreeCreate,
   worktreeDelete,
   worktreeList,
+  worktreeOpen,
   type WorktreeListItem,
 } from "./worktreeApi";
 
@@ -58,6 +60,31 @@ describe("worktreeApi", () => {
     ).rejects.toThrow(
       "worktree response invalid: root.created must be boolean",
     );
+  });
+
+  it("invokes worktree_open and worktree_close with req wrapper", async () => {
+    const target = {
+      branch: "feature/con-71",
+      worktreeDir: "/tmp/repo/.wt/feature-con-71",
+      title: "feature/con-71",
+    };
+    const req = { branch: "feature/con-71", basedir: ".wt" };
+    invokeMock.mockResolvedValueOnce({
+      ...target,
+      created: true,
+      exists: true,
+      opened: true,
+    });
+    const opened = await worktreeOpen({ ...req, deletehook: "make clean" });
+    expect(invokeMock).toHaveBeenLastCalledWith("worktree_open", {
+      req: { ...req, deletehook: "make clean" },
+    });
+    expect(opened.opened).toBe(true);
+
+    invokeMock.mockResolvedValueOnce({ ...target, removed: false });
+    const closed = await worktreeClose(req);
+    expect(invokeMock).toHaveBeenLastCalledWith("worktree_close", { req });
+    expect(closed.removed).toBe(false);
   });
 
   it("invokes worktree_delete with req wrapper", async () => {

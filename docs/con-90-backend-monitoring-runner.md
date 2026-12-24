@@ -7,7 +7,8 @@ This procedure verifies that monitoring is backend-resident and no manual orches
 ## Preconditions
 
 - Start from repository root.
-- `make dev` runs the Tauri backend.
+- `make dev` runs the Tauri backend with this repository as the project (`COCKPIT_ROOT`).
+- `COCKPIT_MONITORING_IGNORE_LOGS_DIR` is not set to a true value. The runner is on by default, and that variable turns it off.
 - Codex execution logs are written to `logs/codex/<task-id>/*.jsonl` in either root or worktree.
 
 ## Validation Steps
@@ -51,6 +52,7 @@ tail -n 20 logs/monitoring/lifecycle.jsonl
 ## Expected Result
 
 - Runner starts automatically at backend boot.
+- Lines that a log file already holds at the first start of the runner are not replayed. A log file created later is read from its first line.
 - New codex jsonl lines are ingested by backend lifecycle pipeline.
 - After backend restart, runner resumes and continues ingesting new lines.
 - No orchestrator manual watch process is needed.

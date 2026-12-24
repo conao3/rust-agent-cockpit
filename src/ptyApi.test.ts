@@ -1,6 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ptyClose, ptyCreate, ptyResize, ptyWrite } from "./ptyApi";
+import {
+  parsePtyOutput,
+  ptyClose,
+  ptyCreate,
+  ptyResize,
+  ptyWrite,
+} from "./ptyApi";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
@@ -14,9 +20,15 @@ beforeEach(() => {
 
 describe("ptyApi", () => {
   it("invokes pty_create with camelCase taskId in req wrapper", async () => {
-    invokeMock.mockResolvedValueOnce({ id: "pty-42" });
+    invokeMock.mockResolvedValueOnce({
+      id: "pty-42",
+      scrollback: "earlier",
+      seq: 3,
+    });
 
     const response = await ptyCreate({
+      cockpitId: "default",
+      nodeId: "leader",
       cols: 120,
       rows: 36,
       cwd: "/tmp/worktree",
@@ -26,6 +38,8 @@ describe("ptyApi", () => {
 
     expect(invokeMock).toHaveBeenCalledWith("pty_create", {
       req: {
+        cockpitId: "default",
+        nodeId: "leader",
         cols: 120,
         rows: 36,
         cwd: "/tmp/worktree",
@@ -37,7 +51,18 @@ describe("ptyApi", () => {
       invokeMock.mock.calls[0]?.[1] as { req: Record<string, unknown> }
     ).req;
     expect(sentReq).not.toHaveProperty("task_id");
-    expect(response).toEqual({ id: "pty-42" });
+    expect(response).toEqual({ id: "pty-42", scrollback: "earlier", seq: 3 });
+  });
+
+  it("rejects a malformed pty_create response and output event", async () => {
+    invokeMock.mockResolvedValueOnce({ id: "pty-42", scrollback: "" });
+
+    await expect(
+      ptyCreate({ cockpitId: "default", nodeId: "leader", cols: 1, rows: 1 }),
+    ).rejects.toThrow("pty payload invalid: root.seq must be finite number");
+    expect(() => parsePtyOutput("unscoped")).toThrow(
+      "pty payload invalid: root must be object",
+    );
   });
 
   it("invokes pty_write, pty_resize, and pty_close with req wrapper", async () => {

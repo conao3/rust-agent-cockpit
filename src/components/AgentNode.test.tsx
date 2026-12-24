@@ -1,15 +1,30 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CockpitSessionContext } from "../cockpitSession";
+import type { NodeActivity } from "../nodeActivityApi";
+import type { LaunchContext } from "../ptyContext";
 import { AgentNode, type AgentNodeData } from "./AgentNode";
+
+type FlowNode = { id: string; data: AgentNodeData };
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
   listen: vi.fn(),
   unlisten: vi.fn(),
+  setNodes: vi.fn(),
   write: vi.fn(),
   writeln: vi.fn(),
   dispose: vi.fn(),
+  onData: vi.fn(),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
@@ -17,7 +32,7 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: mocks.listen }));
 vi.mock("reactflow", () => ({
   Handle: () => null,
   Position: { Top: "top", Bottom: "bottom" },
-  useReactFlow: () => ({ setNodes: vi.fn() }),
+  useReactFlow: () => ({ setNodes: mocks.setNodes }),
 }));
 vi.mock("@xterm/addon-fit", () => ({
   FitAddon: class {
@@ -31,29 +46,59 @@ vi.mock("xterm", () => ({
     write = mocks.write;
     writeln = mocks.writeln;
     dispose = mocks.dispose;
+    onData = mocks.onData;
     loadAddon() {}
     open() {}
     focus() {}
-    onData() {
-      return { dispose: vi.fn() };
-    }
   },
 }));
 
-function openNode(overrides: Partial<AgentNodeData> = {}) {
-  const data = {
-    label: "Fixture agent",
-    role: "member",
-    status: "idle",
-    expanded: true,
-    ...overrides,
-  } satisfies AgentNodeData;
+const activity = {
+  cockpitId: "team",
+  nodeId: "fixture",
+  ptyId: "fixture-pty",
+  state: "running",
+  ended: false,
+  exitCode: null,
+  updatedAtMs: 1,
+} satisfies NodeActivity;
 
-  return render(
-    <QueryClientProvider client={new QueryClient()}>
+const whenSaved = () => Promise.resolve();
+
+type FixtureProps = {
+  activities?: NodeActivity[];
+  launch?: LaunchContext | null;
+  expanded?: boolean;
+};
+
+function Fixture({
+  activities = [],
+  launch = null,
+  expanded = true,
+}: FixtureProps) {
+  const [node, setNode] = useState<FlowNode>({
+    id: "fixture",
+    data: {
+      label: "Fixture agent",
+      role: "member",
+      agentId: null,
+      cwd: null,
+      taskId: null,
+      member: null,
+      expanded,
+    },
+  });
+  mocks.setNodes.mockImplementation(
+    (update: (nodes: FlowNode[]) => FlowNode[]) =>
+      setNode((current) => update([current])[0]),
+  );
+  return (
+    <CockpitSessionContext.Provider
+      value={{ cockpitId: "team", activities, launch, whenSaved }}
+    >
       <AgentNode
         id="fixture"
-        data={data}
+        data={node.data}
         type="agent"
         selected={false}
         isConnectable
@@ -62,14 +107,36 @@ function openNode(overrides: Partial<AgentNodeData> = {}) {
         yPos={0}
         dragging={false}
       />
-    </QueryClientProvider>,
+    </CockpitSessionContext.Provider>
   );
+}
+
+function openNode(props: FixtureProps = {}) {
+  const client = new QueryClient();
+  const tree = (next: FixtureProps) => (
+    <QueryClientProvider client={client}>
+      <Fixture {...next} />
+    </QueryClientProvider>
+  );
+  const view = render(tree(props));
+  return { ...view, update: (next: FixtureProps) => view.rerender(tree(next)) };
+}
+
+function mockSession(session: { id: string; scrollback: string; seq: number }) {
+  mocks.invoke.mockImplementation((command) =>
+    Promise.resolve(command === "pty_create" ? session : undefined),
+  );
+}
+
+function callsOf(command: string) {
+  return mocks.invoke.mock.calls.filter(([name]) => name === command);
 }
 
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.listen.mockResolvedValue(mocks.unlisten);
-  mocks.invoke.mockResolvedValue(undefined);
+  mocks.onData.mockReturnValue({ dispose: vi.fn() });
+  mockSession({ id: "fixture-pty", scrollback: "", seq: 0 });
   vi.stubGlobal(
     "ResizeObserver",
     class {
@@ -85,55 +152,98 @@ afterEach(() => {
 });
 
 describe("agent terminal", () => {
-  it("subscribes before creating and displays only output for its session", async () => {
+  it("combines the snapshot with live output without repeating a chunk", async () => {
     mocks.invoke.mockImplementation((command) => {
       if (command !== "pty_create") return Promise.resolve();
       const onOutput = mocks.listen.mock.calls[0]?.[1];
-      onOutput({ payload: { id: "other", data: "unrelated" } });
-      onOutput({ payload: "unscoped" });
-      onOutput({ payload: { id: "fixture-pty", data: "first output" } });
-      return Promise.resolve({ id: "fixture-pty" });
+      onOutput({ payload: { id: "other", seq: 9, data: "unrelated" } });
+      onOutput({ payload: { id: "fixture-pty", seq: 2, data: "in snapshot" } });
+      onOutput({ payload: { id: "fixture-pty", seq: 3, data: "after" } });
+      return Promise.resolve({ id: "fixture-pty", scrollback: "past", seq: 2 });
     });
-    const node = openNode();
+    openNode();
 
-    expect((await screen.findByRole("status")).textContent).toMatch(
-      /terminal/i,
-    );
     await screen.findByText("Terminal attached");
-    expect(mocks.write.mock.calls).toEqual([["first output"]]);
-    expect(mocks.invoke).toHaveBeenCalledWith("pty_create", {
-      req: expect.objectContaining({ cols: 80, rows: 24 }),
-    });
+    expect(mocks.write.mock.calls.map(([data]) => data)).toEqual([
+      "past",
+      "after",
+    ]);
+    expect(callsOf("pty_create")).toEqual([
+      [
+        "pty_create",
+        {
+          req: { cockpitId: "team", nodeId: "fixture", cols: 80, rows: 24 },
+        },
+      ],
+    ]);
+  });
 
-    node.unmount();
-    expect(mocks.unlisten).toHaveBeenCalledOnce();
+  it("does not forward terminal replies to replayed output", async () => {
+    mockSession({ id: "fixture-pty", scrollback: "past", seq: 1 });
+    openNode();
+    await screen.findByText("Terminal attached");
+    const [input] = mocks.onData.mock.calls[0];
+
+    input("reply");
+    expect(callsOf("pty_write")).toEqual([]);
+
+    mocks.write.mock.calls[0][1]();
+    input("typed");
     await waitFor(() =>
-      expect(mocks.invoke).toHaveBeenCalledWith("pty_close", {
-        req: { id: "fixture-pty" },
-      }),
+      expect(callsOf("pty_write")).toEqual([
+        ["pty_write", { req: { id: "fixture-pty", data: "typed" } }],
+      ]),
     );
   });
 
-  it("closes a session that finishes creating after the node unmounts", async () => {
-    let resolveCreation!: (session: { id: string }) => void;
-    const pending = new Promise<{ id: string }>((resolve) => {
-      resolveCreation = resolve;
-    });
-    mocks.invoke.mockImplementation((command) =>
-      command === "pty_create" ? pending : Promise.resolve(),
-    );
-    const node = openNode();
-    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledOnce());
-    node.unmount();
-    resolveCreation({ id: "late" });
+  it("keeps the terminal mounted while the node is collapsed", async () => {
+    openNode({ activities: [activity] });
+    const status = await screen.findByText("Terminal attached");
 
-    await waitFor(() =>
-      expect(mocks.invoke).toHaveBeenCalledWith("pty_close", {
-        req: { id: "late" },
-      }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "collapse" }));
+    expect(screen.getByText("Terminal attached")).toBe(status);
+    expect(status.closest(".hidden")).not.toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "terminal" }));
+    expect(status.closest(".hidden")).toBeNull();
+    expect(callsOf("pty_create")).toHaveLength(1);
+    expect(callsOf("pty_close")).toHaveLength(0);
+    expect(mocks.dispose).not.toHaveBeenCalled();
+  });
+
+  it("detaches without ending the session when the node unmounts", async () => {
+    const node = openNode();
+    await screen.findByText("Terminal attached");
+    node.unmount();
+
     expect(mocks.unlisten).toHaveBeenCalledOnce();
-    expect(mocks.write).not.toHaveBeenCalled();
+    expect(mocks.dispose).toHaveBeenCalledOnce();
+    expect(callsOf("pty_close")).toHaveLength(0);
+  });
+
+  it("ends the session only through the terminate button", async () => {
+    openNode({ activities: [activity], expanded: false });
+    expect(callsOf("pty_create")).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "terminate" }));
+    await waitFor(() =>
+      expect(callsOf("pty_close")).toEqual([
+        ["pty_close", { req: { id: "fixture-pty" } }],
+      ]),
+    );
+  });
+
+  it("starts a new session after the process ended", async () => {
+    const node = openNode({ activities: [activity] });
+    await screen.findByText("Terminal attached");
+    expect(screen.queryByRole("button", { name: "restart" })).toBeNull();
+
+    node.update({
+      activities: [{ ...activity, state: "exited", ended: true }],
+    });
+    expect(screen.queryByRole("button", { name: "terminate" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "restart" }));
+    await waitFor(() => expect(callsOf("pty_create")).toHaveLength(2));
   });
 
   it("releases a late listener without starting a terminal", async () => {
@@ -145,9 +255,9 @@ describe("agent terminal", () => {
     );
     const node = openNode();
     node.unmount();
-    resolveListen(mocks.unlisten);
+    await act(async () => resolveListen(mocks.unlisten));
 
-    await waitFor(() => expect(mocks.unlisten).toHaveBeenCalledOnce());
+    expect(mocks.unlisten).toHaveBeenCalledOnce();
     expect(mocks.invoke).not.toHaveBeenCalled();
   });
 
@@ -160,31 +270,40 @@ describe("agent terminal", () => {
       expect.stringContaining("fixture spawn error"),
     );
     expect(mocks.unlisten).toHaveBeenCalledOnce();
-    expect(mocks.invoke).toHaveBeenCalledOnce();
   });
 
-  it("forwards camelCase taskId, member, and cwd in pty_create payload", async () => {
-    mocks.invoke.mockImplementation((command) =>
-      command === "pty_create"
-        ? Promise.resolve({ id: "routed-pty" })
-        : Promise.resolve(),
-    );
-    const node = openNode({
+  it("forwards the launch options that name this node only", async () => {
+    const options = {
       cwd: ".wt/con-101",
       taskId: "CON-101",
       member: "MemberA",
-    });
-
+    };
+    const node = openNode({ launch: { nodeId: "fixture", ...options } });
     await screen.findByText("Terminal attached");
-    expect(mocks.invoke).toHaveBeenCalledWith("pty_create", {
-      req: {
-        cols: 80,
-        rows: 24,
-        cwd: ".wt/con-101",
-        taskId: "CON-101",
-        member: "MemberA",
-      },
-    });
+    expect(callsOf("pty_create")[0][1].req).toMatchObject(options);
     node.unmount();
+
+    mocks.invoke.mockClear();
+    openNode({ launch: { nodeId: "other", ...options } });
+    await screen.findByText("Terminal attached");
+    expect(callsOf("pty_create")[0][1].req.cwd).toBeUndefined();
+  });
+});
+
+describe("agent node border", () => {
+  it.each([
+    [undefined, "border-slate-600", "not started"],
+    ["input_wait", "border-amber-400", "waiting for input"],
+    ["running", "border-emerald-400", "running"],
+    ["error", "border-red-500", "error"],
+    ["exited", "border-violet-400", "process exited"],
+  ] as const)("shows %s as %s", (state, border, label) => {
+    openNode({
+      expanded: false,
+      activities: state ? [{ ...activity, state }] : [],
+    });
+    const node = screen.getByTestId("agent-node-fixture");
+    expect(node.classList.contains(border)).toBe(true);
+    expect(node.textContent).toContain(label);
   });
 });

@@ -8,9 +8,10 @@ import {
   createRouter,
   useParams,
 } from "@tanstack/react-router";
+import type { CockpitRouteSearch } from "./ptyContext";
 import { CockpitListRoute } from "./routes/CockpitListRoute";
 import { HomeRoute } from "./routes/HomeRoute";
-import { LinearInboxRoute } from "./routes/LinearInboxRoute";
+import { MessagesRoute } from "./routes/MessagesRoute";
 import { MvpRoute } from "./routes/MvpRoute";
 import { SettingsRoute } from "./routes/SettingsRoute";
 import { TaskLifecycleRoute } from "./routes/TaskLifecycleRoute";
@@ -18,15 +19,6 @@ import { WorktreeManagerRoute } from "./routes/WorktreeManagerRoute";
 
 const navLinkClass =
   "rounded-full border border-slate-600 px-3 py-1 text-[11px] font-semibold uppercase tracking-[0.1em] text-slate-300 transition hover:border-cyan-300 hover:text-cyan-100";
-
-type CockpitRouteSearch = {
-  pty?: string;
-  task_id?: string;
-  taskId?: string;
-  agent?: string;
-  member?: string;
-  cwd?: string;
-};
 
 function parseOptionalSearchParam(value: unknown): string | undefined {
   if (typeof value !== "string") {
@@ -108,14 +100,14 @@ function RootLayout() {
             tasks
           </Link>
           <Link
-            to="/agent-cockpit/$cockpit_id/inbox"
+            to="/agent-cockpit/$cockpit_id/messages"
             params={{ cockpit_id: activeCockpitId }}
             className={navLinkClass}
             activeProps={{
               className: `${navLinkClass} border-cyan-300 bg-cyan-300 text-slate-900`,
             }}
           >
-            inbox
+            messages
           </Link>
           <Link
             to="/agent-cockpit/$cockpit_id/worktrees"
@@ -185,16 +177,6 @@ function LegacyCockpitRedirect() {
   );
 }
 
-function LegacyInboxRedirect() {
-  return (
-    <Navigate
-      to="/agent-cockpit/$cockpit_id/inbox"
-      params={{ cockpit_id: "default" }}
-      replace
-    />
-  );
-}
-
 const legacyCockpitRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/cockpit",
@@ -213,16 +195,10 @@ const taskLifecycleRoute = createRoute({
   component: TaskLifecycleRoute,
 });
 
-const linearInboxRoute = createRoute({
+const messagesRoute = createRoute({
   getParentRoute: () => rootRoute,
-  path: "/agent-cockpit/$cockpit_id/inbox",
-  component: LinearInboxRoute,
-});
-
-const legacyLinearInboxRoute = createRoute({
-  getParentRoute: () => rootRoute,
-  path: "/linear-inbox",
-  component: LegacyInboxRedirect,
+  path: "/agent-cockpit/$cockpit_id/messages",
+  component: MessagesRoute,
 });
 
 const worktreeRoute = createRoute({
@@ -239,8 +215,7 @@ const routeTree = rootRoute.addChildren([
   settingsRoute,
   legacySettingsRoute,
   taskLifecycleRoute,
-  linearInboxRoute,
-  legacyLinearInboxRoute,
+  messagesRoute,
   worktreeRoute,
 ]);
 

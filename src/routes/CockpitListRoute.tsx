@@ -52,8 +52,12 @@ export function CockpitListRoute() {
   const deleteMutation = useMutation({
     mutationFn: (id: string) => cockpitDelete({ id }),
     onSettled: () => setPendingId(null),
-    onSuccess: () =>
-      queryClient.invalidateQueries({ queryKey: ["cockpitList"] as const }),
+    onSuccess: (_response, id) => {
+      queryClient.removeQueries({ queryKey: ["cockpit", id] as const });
+      return queryClient.invalidateQueries({
+        queryKey: ["cockpitList"] as const,
+      });
+    },
   });
 
   const error = queryError

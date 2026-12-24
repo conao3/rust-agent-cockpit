@@ -1,6 +1,6 @@
 # Linear Usage Guide
 
-This document describes how we use Linear for project management and inter-agent messaging in agent-cockpit.
+This document describes how we use Linear for project management in agent-cockpit. Messages between agents stay inside the app: see [messaging.md](messaging.md).
 
 ## Structure
 
@@ -71,42 +71,6 @@ Parent Issues represent a coherent area of work. Sub-issues are the actual imple
 
 Set priority based on the phase: Phase 0–1 tasks are Urgent, Phase 2–4 are High, Phase 5–6 are Medium.
 
-## Agent Messaging via Linear Comments
-
-Linear Issue Comments serve as the message transport for inter-agent communication.
-
-### Convention
-
-Each agent is associated with one Linear Issue (its current task). Other agents send messages by posting comments on that Issue.
-
-```
-@agent-b: Please implement the PTY resize handler and reply when done.
-```
-
-cockpit monitors for new comments via:
-
-1. **Linear Webhook** (preferred): push notification when a comment is created
-2. **Polling** (fallback): cockpit polls the Linear API at a configurable interval
-
-When a comment arrives, cockpit checks the edge graph and injects the comment body into the target agent's PTY stdin.
-
-### Message lifecycle
-
-1. Sender agent posts a comment on the target Issue
-2. cockpit receives the event (webhook or poll)
-3. cockpit resolves the target agent by Issue ID
-4. cockpit checks that an edge exists from sender to target
-5. cockpit injects the comment into the target's PTY stdin
-6. Target agent processes the input and may reply with another comment
-
-### Comment format
-
-Keep comments concise and actionable. Prefix with the sender's agent name for clarity:
-
-```
-[leader] Break down CON-21 into the following sub-tasks and implement them in order: ...
-```
-
 ## Workflow for Agents
 
 When starting work on an Issue:
@@ -122,20 +86,6 @@ When blocked:
 
 - Post a comment on the Issue explaining the blocker
 - Tag the relevant agent or human by name in the comment
-
-## Linear API Access
-
-Set the following environment variable before launching cockpit:
-
-```bash
-export LINEAR_API_KEY=lin_api_...
-```
-
-The API key is used for:
-
-- Fetching Issue and comment data
-- Posting comments on behalf of agents (via cockpit)
-- Registering and receiving webhooks
 
 ## Useful Linear MCP Commands
 

@@ -1,4 +1,4 @@
-import { type CockpitDocument } from "../cockpitApi";
+import type { NewCockpitDocument } from "../cockpitApi";
 
 let cockpitSequence = 0;
 
@@ -22,21 +22,21 @@ function nextUniqueSuffix(): string {
   return `${seqPart}${randPart}`;
 }
 
-export function buildNewCockpitDocument(now = new Date()): CockpitDocument {
+export function buildNewCockpitDocument(now = new Date()): NewCockpitDocument {
   const id = `cockpit-${timestampToken(now)}-${nextUniqueSuffix()}`;
   return {
     id,
     title: `Cockpit ${now.toLocaleString()}`,
-    cwd: `.wt/${id}`,
+    cwd: ".",
     taskId: null,
     member: null,
   };
 }
 
-export function filterCockpits(
-  rows: CockpitDocument[],
+export function filterCockpits<T extends NewCockpitDocument>(
+  rows: T[],
   query: string,
-): CockpitDocument[] {
+): T[] {
   const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
   if (terms.length === 0) return rows;
 
