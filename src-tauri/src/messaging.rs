@@ -816,16 +816,26 @@ mod tests {
         let broker = MessageBroker::default();
         let script = ensure_send_script(&root).unwrap();
         let run = |node: &str, args: &[&str]| {
-            Command::new(&script)
-                .args(args)
-                .env(
-                    "COCKPIT_OUTBOX",
-                    outbox_dir_path(&root, DEFAULT_COCKPIT_ID, node),
-                )
-                .stdin(std::process::Stdio::null())
-                .status()
-                .unwrap()
-                .success()
+            for attempt in 0..20 {
+                match Command::new(&script)
+                    .args(args)
+                    .env(
+                        "COCKPIT_OUTBOX",
+                        outbox_dir_path(&root, DEFAULT_COCKPIT_ID, node),
+                    )
+                    .stdin(std::process::Stdio::null())
+                    .status()
+                {
+                    Ok(status) => return status.success(),
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 19 =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    Err(err) => panic!("failed to run {}: {err}", script.display()),
+                }
+            }
+            unreachable!()
         };
         assert!(run("leader", &["member-a", "build", "it\nnow \u{1b}[31m"]));
         assert!(run("member-a", &["leader", "not connected"]));
