@@ -6,6 +6,7 @@ workflows:
     '.github/workflows/required-check.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-node@v7.2.0'
+        - 'cachix/install-nix-action@v32.1.1'
         - 'pnpm/action-setup@v6.1.1'
         - 'swatinem/rust-cache@v2.9.3'
 dependencies:
@@ -19,6 +20,11 @@ dependencies:
         commit: 'sha1-8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce'
         owner_id: 44036562
         repo_id: 189476904
+    'cachix/install-nix-action@v32.1.1':
+        ref: 'v32.1.1'
+        commit: 'sha1-f0447bf06aa65bf41cbcb8dc59be1676534b620c'
+        owner_id: 36824654
+        repo_id: 212301524
     'pnpm/action-setup@v6.1.1':
         ref: 'v6.1.1'
         commit: 'sha1-73e46992e05b19abd31f2f3c20e0e7370d762115'

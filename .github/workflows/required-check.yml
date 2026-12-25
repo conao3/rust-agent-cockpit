@@ -82,3 +82,19 @@ jobs:
 
       - name: Build frontend
         run: pnpm build
+
+  nix:
+    name: nix
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v32.1.1
+
+      - name: Check formatting
+        run: nix fmt -- --ci
+
+      - name: Check flake and Lean model
+        run: nix flake check
