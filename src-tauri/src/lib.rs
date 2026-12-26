@@ -7,6 +7,7 @@ mod fsutil;
 mod launch;
 mod messaging;
 mod monitoring;
+mod providers;
 mod pty;
 #[cfg(test)]
 mod test_support;
@@ -108,6 +109,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::project_status,
+            commands::provider_snapshot,
             commands::project_select,
             commands::pty_create,
             commands::pty_write,

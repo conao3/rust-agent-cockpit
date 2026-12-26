@@ -108,6 +108,21 @@ Backend (Rust + Tauri 2)
 | `TaskCompleted`      | `done`             | `completed`        | `done`          |
 | `PostToolUseFailure` | `failed`           | `error`            | `failed`        |
 
+## Quota and cagent sessions
+
+Open **Quota & sessions** on the cockpit canvas to refresh local data every five seconds. Closing the panel stops polling. Both sources are optional and read-only.
+
+Set `COCKPIT_QUOTA_FILE` to an absolute path containing a single `llm-quota` JSON report or a history with one report per line. To append a sample to the default history, run the following periodically with `jq` installed.
+
+```bash
+mkdir -p "$HOME/.llm-quota"
+llm-quota --output json usage list-usages | jq -c . >> "$HOME/.llm-quota/history.jsonl"
+```
+
+Meters show the last observation per provider, binary and window in the final 1 MiB. Burn is the drop in percentage points per hour between two observations in the same window, or the average since `PeriodStart` if available. A warning indicates that this pace would exhaust quota before `ResetsAt`. Check the observation time when history collection stops.
+
+The session root follows cagent's absolute `CAGENT_SESSION_DIR`, then `$XDG_RUNTIME_DIR/cagent/session`, then `${XDG_STATE_HOME:-$HOME/.local/state}/cagent/session`. If the default root is absent, the panel checks `~/.cagent/sessions` or `~/.cagent`. Each session directory contains `meta.json` with `pid`, `cwd` and optional Linux `start_ticks`. Choose **Inspect events** to follow up to 20 recent JSON records from the last 64 KiB of that session's `output.jsonl`, newest first. Logs can contain private conversation data.
+
 ## Agent Messages
 
 Agents send each other messages with `"$COCKPIT_SEND" <node-id> <message>`, and people send them from `/agent-cockpit/:cockpit_id/messages`. A message needs a directed edge from sender to receiver and is held until the receiver waits for input. See [docs/messaging.md](docs/messaging.md).

@@ -1,3 +1,4 @@
+import { ProviderPanel } from "./components/ProviderPanel";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useMemo, useRef, useState } from "react";
 import ReactFlow, {
@@ -171,6 +172,7 @@ function CockpitGraph({ initial, search }: CockpitGraphProps) {
             <Background color="#1e293b" gap={20} size={1} />
             <Controls showInteractive={false} />
           </ReactFlow>
+          <ProviderPanel />
           <button
             type="button"
             onClick={() => commit([...nodes, createNode(nodes)], edges)}

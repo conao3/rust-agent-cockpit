@@ -28,6 +28,7 @@ use crate::{
             TaskLifecycleSnapshot, TaskLifecycleTransitionRequest, TaskRegistrationRequest,
         },
     },
+    providers::{ProviderRequest, ProviderSnapshot},
     pty::{
         make_pty_size, NodeActivity, NodeActivityListRequest, NodeKey, PtyCloseRequest,
         PtyCreateRequest, PtyCreateResponse, PtyManager, PtyResizeRequest, PtyWriteRequest,
@@ -468,4 +469,11 @@ pub(crate) fn task_get_lifecycle(
 ) -> Result<TaskLifecycleSnapshot, String> {
     let state = lock_unpoisoned(&manager.state);
     state.get_registered_lifecycle(req)
+}
+
+#[tauri::command]
+pub(crate) async fn provider_snapshot(req: ProviderRequest) -> Result<ProviderSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::providers::snapshot(req))
+        .await
+        .map_err(|err| err.to_string())
 }
