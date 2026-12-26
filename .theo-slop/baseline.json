@@ -1,0 +1,27 @@
+{
+  "base": "659a0ab8397584a3df192a155435e79b6bec345f",
+  "platform": "Linux x86_64 Debian 13, 5 available CPUs",
+  "clock": "Python perf_counter_ns around process execution, sequential runs within each suite. Installation and Rust compilation excluded.",
+  "flakes_observed": 0,
+  "frontend": {
+    "command": "pnpm test",
+    "wall_ns": [8619329604, 7134945951, 6997928507, 6442089402, 7507430861],
+    "median_ns": 7134945951,
+    "passed_per_run": 89,
+    "failed_per_run": 0,
+    "skipped_per_run": 0,
+    "files": 19,
+    "versions": "Node 26.15.1, pnpm 12.9.0, Vitest 5.1.2, frozen install"
+  },
+  "rust": {
+    "command": "native libtest binary, no arguments",
+    "wall_ns": [387968743, 380791948, 380539480, 391286982, 391828188],
+    "median_ns": 387968743,
+    "passed_per_run": 86,
+    "failed_per_run": 0,
+    "skipped_per_run": 0,
+    "version": "rustc 1.100.1, debug",
+    "scope": "All 86 unit tests in original modules. WebKitGTK 4.1 development files unavailable. Full Tauri build and IPC integration unverified.",
+    "harness": "Temporary edition 2021 library outside checkout. Copy Cargo.lock and use original non-Tauri dependencies and proptest. Import original modules by absolute #[path], including monitoring submodules and test_support, excluding main, lib and commands. Alias self as tauri with cloneable AppHandle and panicking Emitter::emit and Manager::state stand-ins. Compile cargo test --lib --no-run and time the resulting executable. No desktop calls exercised. Separate audit probes excluded."
+  }
+}

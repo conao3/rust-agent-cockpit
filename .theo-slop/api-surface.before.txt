@@ -1,0 +1,1222 @@
+Base 659a0ab8397584a3df192a155435e79b6bec345f
+Rust library agent_cockpit_lib (all modules private)
+pub fn run()
+Project selection: COCKPIT_ROOT or --cockpit-root
+Events: pty-output, node-activity, cockpit-messages, monitoring-lifecycle, monitoring-hook
+
+Registered Tauri commands (req wrapper, injected app/state omitted)
+project_status(req: ProjectStatusRequest) -> ProjectStatusResponse
+provider_snapshot(req: ProviderRequest) -> Result<ProviderSnapshot, String>
+project_select(req: ProjectSelectRequest) -> Result<ProjectSelectResponse, String>
+pty_create(req: PtyCreateRequest) -> Result<PtyCreateResponse, String>
+pty_write(req: PtyWriteRequest) -> Result<(), String>
+pty_resize(req: PtyResizeRequest) -> Result<(), String>
+pty_close(req: PtyCloseRequest) -> Result<(), String>
+node_activity_list(req: NodeActivityListRequest) -> Vec<NodeActivity>
+worktree_create(req: WorktreeCreateRequest) -> Result<WorktreeLifecycleResponse, String>
+worktree_open(req: WorktreeOpenRequest) -> Result<WorktreeLifecycleResponse, String>
+worktree_close(req: WorktreeCloseRequest) -> Result<WorktreeCloseResponse, String>
+worktree_delete(req: WorktreeDeleteRequest) -> Result<WorktreeDeleteResponse, String>
+worktree_list(req: WorktreeListRequest) -> Result<Vec<WorktreeListItem>, String>
+worktree_title_info(req: WorktreeTitleInfoRequest) -> Result<WorktreeLifecycleResponse, String>
+claude_prepare_worktree_hooks(req: ClaudeWorktreeHooksRequest) -> Result<ClaudeWorktreeHooksResponse, String>
+agent_settings_get(req: AgentSettingsGetRequest) -> Result<AgentSettingsDocument, String>
+agent_settings_save(req: AgentSettingsSaveRequest) -> Result<AgentSettingsDocument, String>
+cockpit_list(req: CockpitListRequest) -> Result<Vec<CockpitDocument>, String>
+cockpit_get(req: CockpitGetRequest) -> Result<CockpitDocument, String>
+cockpit_create(req: CockpitCreateRequest) -> Result<CockpitDocument, String>
+cockpit_save(req: CockpitSaveRequest) -> Result<CockpitDocument, String>
+cockpit_delete(req: CockpitDeleteRequest) -> Result<CockpitDeleteResponse, String>
+cockpit_message_send(req: MessageSendRequest) -> Result<CockpitMessage, String>
+cockpit_message_list(req: MessageListRequest) -> Result<Vec<CockpitMessage>, String>
+cockpit_message_deliver(req: MessageActionRequest) -> Result<CockpitMessage, String>
+cockpit_message_cancel(req: MessageActionRequest) -> Result<CockpitMessage, String>
+monitoring_ingest_lifecycle_event(req: LifecycleIngestRequest) -> Result<LifecycleIngestResponse, String>
+monitoring_get_lifecycle_state(req: LifecycleStateQueryRequest) -> Result<Option<LifecycleStateResponse>, String>
+task_register_definition(req: TaskRegistrationRequest) -> Result<TaskLifecycleSnapshot, String>
+task_transition_lifecycle(req: TaskLifecycleTransitionRequest) -> Result<TaskLifecycleSnapshot, String>
+task_get_lifecycle(req: TaskLifecycleLookupRequest) -> Result<TaskLifecycleSnapshot, String>
+
+Wire types and supporting serde declarations (Rust spelling, apply serde attributes)
+
+src-tauri/src/agent_settings.rs
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct AgentSettings {
+    id: String,
+    name: String,
+    command: String,
+    system_prompt: Option<String>,
+    #[serde(default)]
+    tool_restrictions: Vec<String>,
+}
+
+src-tauri/src/agent_settings.rs
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct AgentSettingsDocument {
+    version: u32,
+    #[serde(default)]
+    agents: Vec<AgentSettings>,
+}
+
+src-tauri/src/agent_settings.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentSettingsGetRequest {
+    cockpit_id: String,
+}
+
+src-tauri/src/agent_settings.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentSettingsSaveRequest {
+    cockpit_id: String,
+    settings: AgentSettingsDocument,
+}
+
+src-tauri/src/claude_hooks.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeWorktreeHooksRequest {
+    worktree_dir: String,
+    task_id: String,
+    member: String,
+}
+
+src-tauri/src/claude_hooks.rs
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeWorktreeHooksResponse {
+    settings_path: String,
+    hook_script_path: String,
+    log_file_path: String,
+}
+
+src-tauri/src/cockpit.rs
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum CockpitNodeRole {
+    Leader,
+    Member,
+}
+
+src-tauri/src/cockpit.rs
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+struct CockpitNodePosition {
+    x: f64,
+    y: f64,
+}
+
+src-tauri/src/cockpit.rs
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct CockpitNode {
+    id: String,
+    label: String,
+    role: CockpitNodeRole,
+    position: CockpitNodePosition,
+    agent_id: Option<String>,
+    cwd: Option<String>,
+    task_id: Option<String>,
+    member: Option<String>,
+}
+
+src-tauri/src/cockpit.rs
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct CockpitEdge {
+    id: String,
+    source: String,
+    target: String,
+}
+
+src-tauri/src/cockpit.rs
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", from = "CockpitDocumentInput")]
+struct CockpitDocument {
+    id: String,
+    title: String,
+    cwd: String,
+    task_id: Option<String>,
+    member: Option<String>,
+    nodes: Vec<CockpitNode>,
+    edges: Vec<CockpitEdge>,
+}
+
+src-tauri/src/cockpit.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CockpitDocumentInput {
+    id: String,
+    title: String,
+    cwd: String,
+    task_id: Option<String>,
+    member: Option<String>,
+    nodes: Option<Vec<CockpitNode>>,
+    edges: Option<Vec<CockpitEdge>>,
+}
+
+src-tauri/src/cockpit.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CockpitGetRequest {
+    id: String,
+}
+
+src-tauri/src/cockpit.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CockpitSaveRequest {
+    cockpit: CockpitDocument,
+}
+
+src-tauri/src/cockpit.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CockpitListRequest {}
+
+src-tauri/src/cockpit.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CockpitCreateRequest {
+    cockpit: CockpitDocument,
+}
+
+src-tauri/src/cockpit.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CockpitDeleteRequest {
+    id: String,
+}
+
+src-tauri/src/cockpit.rs
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct CockpitDeleteResponse {
+    id: String,
+    removed: bool,
+}
+
+src-tauri/src/cockpit_root.rs
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LastProject {
+    root: PathBuf,
+}
+
+src-tauri/src/cockpit_root.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectStatusRequest {}
+
+src-tauri/src/cockpit_root.rs
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct ProjectStatusResponse {
+    root: Option<String>,
+    error: Option<String>,
+}
+
+src-tauri/src/cockpit_root.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectSelectRequest {
+    path: String,
+}
+
+src-tauri/src/cockpit_root.rs
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct ProjectSelectResponse {
+    root: String,
+    restart_required: bool,
+}
+
+src-tauri/src/messaging.rs
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MessageStatus {
+    Pending,
+    Delivering,
+    Delivered,
+    Rejected,
+    Failed,
+    Cancelled,
+}
+
+src-tauri/src/messaging.rs
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CockpitMessage {
+    id: String,
+    from: String,
+    to: String,
+    body: String,
+    status: MessageStatus,
+    reason: Option<String>,
+    created_at_ms: u64,
+    updated_at_ms: u64,
+}
+
+src-tauri/src/messaging.rs
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MessageDocument {
+    messages: Vec<CockpitMessage>,
+}
+
+src-tauri/src/messaging.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MessageSendRequest {
+    cockpit_id: String,
+    from: String,
+    to: String,
+    body: String,
+}
+
+src-tauri/src/messaging.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MessageListRequest {
+    cockpit_id: String,
+}
+
+src-tauri/src/messaging.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MessageActionRequest {
+    cockpit_id: String,
+    message_id: String,
+}
+
+src-tauri/src/messaging.rs
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MessagesChangedEvent {
+    cockpit_id: String,
+}
+
+src-tauri/src/monitoring/parse.rs
+#[derive(Debug, Deserialize)]
+struct CodexEventEnvelope {
+    #[serde(rename = "type")]
+    event_type: String,
+    #[serde(default)]
+    item: Option<CodexEventItem>,
+}
+
+src-tauri/src/monitoring/parse.rs
+#[derive(Debug, Deserialize)]
+struct CodexEventItem {
+    #[serde(rename = "type")]
+    item_type: String,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+src-tauri/src/monitoring/runner.rs
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct MonitoringRunnerOffsets {
+    files: HashMap<String, u64>,
+}
+
+src-tauri/src/monitoring/state.rs
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TaskLifecycleState {
+    Sent,
+    Ack,
+    InProgress,
+    Done,
+    Failed,
+}
+
+src-tauri/src/monitoring/state.rs
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum LifecycleDecision {
+    Applied,
+    Duplicate,
+    Stale,
+}
+
+src-tauri/src/monitoring/state.rs
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum HookLifecycleEventKind {
+    InputWait,
+    ToolRunning,
+    Completed,
+    Error,
+}
+
+src-tauri/src/monitoring/state.rs
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LifecycleIngestRequest {
+    task_id: String,
+    member: String,
+    state: TaskLifecycleState,
+    message_id: Option<String>,
+    dedupe_key: Option<String>,
+    source: Option<String>,
+}
+
+src-tauri/src/monitoring/state.rs
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LifecycleIngestResponse {
+    decision: LifecycleDecision,
+    task_id: String,
+    member: String,
+    current_state: TaskLifecycleState,
+    event_key: String,
+    updated_at_ms: u64,
+}
+
+src-tauri/src/monitoring/state.rs
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HookLifecycleEvent {
+    task_id: String,
+    member: String,
+    hook_event: HookLifecycleEventKind,
+    current_state: TaskLifecycleState,
+    source: String,
+    event_key: String,
+    updated_at_ms: u64,
+    message_id: Option<String>,
+    raw_hook_event: Option<String>,
+}
+
+src-tauri/src/monitoring/state.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LifecycleStateQueryRequest {
+    task_id: String,
+    member: String,
+}
+
+src-tauri/src/monitoring/state.rs
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct LifecycleStateResponse {
+    task_id: String,
+    member: String,
+    state: TaskLifecycleState,
+    last_event_id: Option<String>,
+    updated_at_ms: u64,
+    history_len: usize,
+}
+
+src-tauri/src/monitoring/state.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskRegistrationRequest {
+    task_id: String,
+    member: String,
+    title: Option<String>,
+    dedupe_key: Option<String>,
+}
+
+src-tauri/src/monitoring/state.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskLifecycleTransitionRequest {
+    task_id: String,
+    member: String,
+    state: TaskLifecycleState,
+    message_id: Option<String>,
+    dedupe_key: Option<String>,
+    source: Option<String>,
+}
+
+src-tauri/src/monitoring/state.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskLifecycleLookupRequest {
+    task_id: String,
+    member: String,
+}
+
+src-tauri/src/monitoring/state.rs
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct TaskLifecycleSnapshot {
+    task_id: String,
+    member: String,
+    title: Option<String>,
+    dedupe_key: Option<String>,
+    state: Option<TaskLifecycleState>,
+    last_event_id: Option<String>,
+    updated_at_ms: Option<u64>,
+    history_len: usize,
+}
+
+src-tauri/src/providers.rs
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProviderRequest {
+    session_id: Option<String>,
+}
+
+src-tauri/src/providers.rs
+#[derive(Serialize, Default)]
+struct ProviderSnapshot {
+    samples: Vec<Sample>,
+    sessions: Vec<Session>,
+    events: Vec<String>,
+}
+
+src-tauri/src/providers.rs
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Sample {
+    provider: String,
+    binary: String,
+    period: String,
+    label: String,
+    remaining: f64,
+    observed: String,
+    start: Option<String>,
+    reset: Option<String>,
+}
+
+src-tauri/src/providers.rs
+#[derive(Deserialize)]
+struct Metadata {
+    pid: u32,
+    cwd: String,
+    start_ticks: Option<u64>,
+}
+
+src-tauri/src/providers.rs
+#[derive(Serialize)]
+struct Session {
+    id: String,
+    cwd: String,
+    pid: u32,
+    status: &'static str,
+}
+
+src-tauri/src/pty.rs
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum NodeActivityState {
+    InputWait,
+    Running,
+    Error,
+    Exited,
+}
+
+src-tauri/src/pty.rs
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NodeActivity {
+    cockpit_id: String,
+    node_id: String,
+    pty_id: String,
+    state: NodeActivityState,
+    /// Whether the process is gone. An error can also come from a live agent.
+    ended: bool,
+    exit_code: Option<u32>,
+    updated_at_ms: u64,
+}
+
+src-tauri/src/pty.rs
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PtyOutputEvent {
+    id: String,
+    seq: u64,
+    data: String,
+}
+
+src-tauri/src/pty.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PtyCreateRequest {
+    cockpit_id: String,
+    node_id: String,
+    cols: u16,
+    rows: u16,
+    cwd: Option<String>,
+    task_id: Option<String>,
+    member: Option<String>,
+}
+
+src-tauri/src/pty.rs
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PtyCreateResponse {
+    id: String,
+    scrollback: String,
+    seq: u64,
+}
+
+src-tauri/src/pty.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NodeActivityListRequest {
+    cockpit_id: String,
+}
+
+src-tauri/src/pty.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PtyWriteRequest {
+    id: String,
+    data: String,
+}
+
+src-tauri/src/pty.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PtyResizeRequest {
+    id: String,
+    cols: u16,
+    rows: u16,
+}
+
+src-tauri/src/pty.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PtyCloseRequest {
+    id: String,
+}
+
+src-tauri/src/worktree.rs
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeSession {
+    key: String,
+    branch: String,
+    worktree_dir: String,
+    title: String,
+    deletehook: Option<String>,
+}
+
+src-tauri/src/worktree.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeCreateRequest {
+    branch: String,
+    basedir: String,
+    hook: Option<String>,
+    copyignored: Option<bool>,
+}
+
+src-tauri/src/worktree.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeOpenRequest {
+    branch: String,
+    basedir: String,
+    hook: Option<String>,
+    deletehook: Option<String>,
+    copyignored: Option<bool>,
+}
+
+src-tauri/src/worktree.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeCloseRequest {
+    branch: String,
+    basedir: String,
+    delete_on_close: Option<bool>,
+    force: Option<bool>,
+}
+
+src-tauri/src/worktree.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeDeleteRequest {
+    branch: String,
+    basedir: String,
+    deletehook: Option<String>,
+    force: Option<bool>,
+}
+
+src-tauri/src/worktree.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeListRequest {
+    basedir: String,
+}
+
+src-tauri/src/worktree.rs
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeTitleInfoRequest {
+    branch: String,
+    basedir: String,
+}
+
+src-tauri/src/worktree.rs
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeLifecycleResponse {
+    branch: String,
+    worktree_dir: String,
+    title: String,
+    created: bool,
+    exists: bool,
+    opened: bool,
+}
+
+src-tauri/src/worktree.rs
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeCloseResponse {
+    branch: String,
+    worktree_dir: String,
+    title: String,
+    removed: bool,
+}
+
+src-tauri/src/worktree.rs
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeDeleteResponse {
+    branch: String,
+    worktree_dir: String,
+    title: String,
+    removed: bool,
+}
+
+src-tauri/src/worktree.rs
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeListItem {
+    branch: String,
+    worktree_dir: String,
+    title: String,
+    opened: bool,
+    exists: bool,
+}
+
+Frontend declarations (private package, tsc --declaration --emitDeclarationOnly --noEmit false)
+
+src/App.d.ts
+import "reactflow/dist/style.css";
+import { type CockpitRouteSearch } from "./ptyContext";
+type AppProps = {
+    cockpitId: string;
+    search: CockpitRouteSearch;
+};
+declare function App({ cockpitId, search }: AppProps): import("react").JSX.Element;
+export default App;
+
+src/agentSettingsApi.d.ts
+export type AgentSettings = {
+    id: string;
+    name: string;
+    command: string;
+    systemPrompt: string | null;
+    toolRestrictions: string[];
+};
+export type AgentSettingsDocument = {
+    version: number;
+    agents: AgentSettings[];
+};
+type AgentSettingsGetRequest = {
+    cockpitId: string;
+};
+type AgentSettingsSaveRequest = {
+    cockpitId: string;
+    settings: AgentSettingsDocument;
+};
+export declare function agentSettingsGet(req: AgentSettingsGetRequest): Promise<AgentSettingsDocument>;
+export declare function agentSettingsSave(req: AgentSettingsSaveRequest): Promise<AgentSettingsDocument>;
+export {};
+
+src/cockpitApi.d.ts
+declare const nodeRoles: readonly ["leader", "member"];
+export type CockpitNode = {
+    id: string;
+    label: string;
+    role: (typeof nodeRoles)[number];
+    position: {
+        x: number;
+        y: number;
+    };
+    agentId: string | null;
+    cwd: string | null;
+    taskId: string | null;
+    member: string | null;
+};
+export type CockpitEdge = {
+    id: string;
+    source: string;
+    target: string;
+};
+export type CockpitDocument = {
+    id: string;
+    title: string;
+    cwd: string;
+    taskId: string | null;
+    member: string | null;
+    nodes: CockpitNode[];
+    edges: CockpitEdge[];
+};
+/** A cockpit saved without a graph gets the default team. */
+export type NewCockpitDocument = Omit<CockpitDocument, "nodes" | "edges">;
+type CockpitGetRequest = {
+    id: string;
+};
+type CockpitCreateRequest = {
+    cockpit: NewCockpitDocument;
+};
+type CockpitSaveRequest = {
+    cockpit: CockpitDocument;
+};
+type CockpitDeleteRequest = {
+    id: string;
+};
+type CockpitDeleteResponse = {
+    id: string;
+    removed: boolean;
+};
+export declare function cockpitList(): Promise<CockpitDocument[]>;
+export declare function cockpitGet(req: CockpitGetRequest): Promise<CockpitDocument>;
+export declare function cockpitSave(req: CockpitSaveRequest): Promise<CockpitDocument>;
+export declare function cockpitCreate(req: CockpitCreateRequest): Promise<CockpitDocument>;
+export declare function cockpitDelete(req: CockpitDeleteRequest): Promise<CockpitDeleteResponse>;
+export {};
+
+src/cockpitGraph.d.ts
+import { type Edge, type Node } from "reactflow";
+import type { AgentNodeData } from "./components/AgentNode";
+import type { CockpitDocument, CockpitEdge, CockpitNode } from "./cockpitApi";
+export type AgentFlowNode = Node<AgentNodeData>;
+export declare function toFlowNode({ id, position, ...data }: CockpitNode): AgentFlowNode;
+export declare function toFlowEdge(edge: CockpitEdge): Edge;
+export declare function createEdge(source: string, target: string): CockpitEdge;
+export declare function canConnect(edges: Pick<Edge, "source" | "target">[], source: string | null, target: string | null): boolean;
+export declare function createNode(existing: AgentFlowNode[]): AgentFlowNode;
+export declare function toCockpitDocument(base: CockpitDocument, nodes: AgentFlowNode[], edges: Edge[]): CockpitDocument;
+
+src/cockpitSession.d.ts
+import type { NodeActivity } from "./nodeActivityApi";
+import type { LaunchContext } from "./ptyContext";
+type CockpitSession = {
+    cockpitId: string;
+    activities: NodeActivity[];
+    launch: LaunchContext | null;
+    whenSaved: () => Promise<void>;
+};
+export declare const CockpitSessionContext: import("react").Context<CockpitSession | null>;
+export declare function useCockpitSession(): CockpitSession;
+export {};
+
+src/components/AgentNode.d.ts
+import { type NodeProps } from "reactflow";
+import type { CockpitNode } from "../cockpitApi";
+export type AgentNodeData = Omit<CockpitNode, "id" | "position"> & {
+    expanded: boolean;
+};
+export declare function AgentNode({ id, data, selected, isConnectable, }: NodeProps<AgentNodeData>): import("react").JSX.Element;
+
+src/components/AgentSettingsPanel.d.ts
+type AgentSettingsPanelProps = {
+    cockpitId: string;
+};
+export declare function AgentSettingsPanel({ cockpitId }: AgentSettingsPanelProps): import("react").JSX.Element;
+export {};
+
+src/components/EmbeddedTerminal.d.ts
+import "xterm/css/xterm.css";
+type EmbeddedTerminalProps = {
+    nodeId: string;
+    cwd?: string;
+    taskId?: string;
+    member?: string;
+};
+/** Shows the session of a node. Unmounting detaches from it without ending it. */
+export declare function EmbeddedTerminal({ nodeId, cwd, taskId, member, }: EmbeddedTerminalProps): import("react").JSX.Element;
+export {};
+
+src/components/NodeInspector.d.ts
+import type { AgentNodeData } from "./AgentNode";
+type NodeInspectorProps = {
+    nodeId: string;
+    data: AgentNodeData;
+    agents: {
+        id: string;
+        name: string;
+    }[];
+    onApply: (data: AgentNodeData) => void;
+    onDelete: () => void;
+};
+export declare function NodeInspector({ nodeId, data, agents, onApply, onDelete, }: NodeInspectorProps): import("react").JSX.Element;
+export {};
+
+src/components/ProjectGate.d.ts
+import { type ReactNode } from "react";
+/** Shows the app once a project is open, and the project picker until then. */
+export declare function ProjectGate({ children }: {
+    children: ReactNode;
+}): import("react").JSX.Element;
+
+src/components/ProviderPanel.d.ts
+export declare function ProviderPanel(): import("react").JSX.Element;
+
+src/hooks/useNodeActivities.d.ts
+import { type NodeActivity } from "../nodeActivityApi";
+/** The latest activity of every node of a cockpit, updated as the backend reports it. */
+export declare function useNodeActivities(cockpitId: string): NodeActivity[];
+
+src/hooks/usePtyMutations.d.ts
+import { type PtyCloseRequest, type PtyCreateRequest, type PtyResizeRequest, type PtyWriteRequest } from "../ptyApi";
+export declare function usePtyMutations(): {
+    createPty: import("@tanstack/react-query").UseMutateAsyncFunction<{
+        id: string;
+        scrollback: string;
+        seq: number;
+    }, Error, PtyCreateRequest, unknown>;
+    writePty: import("@tanstack/react-query").UseMutateAsyncFunction<void, Error, PtyWriteRequest, unknown>;
+    resizePty: import("@tanstack/react-query").UseMutateAsyncFunction<void, Error, PtyResizeRequest, unknown>;
+    closePty: import("@tanstack/react-query").UseMutateAsyncFunction<void, Error, PtyCloseRequest, unknown>;
+};
+
+src/hooks/useTauriEvent.d.ts
+/** Subscribes to a backend event. Both callbacks must be stable. */
+export declare function useTauriEvent(event: string, onPayload: (payload: unknown) => void, onSubscribed: () => void): void;
+
+src/main.d.ts
+import "@fontsource-variable/source-sans-3";
+import "@fontsource-variable/source-code-pro";
+import "./styles.css";
+
+src/messageApi.d.ts
+declare const messageStatuses: readonly ["pending", "delivering", "delivered", "rejected", "failed", "cancelled"];
+export type CockpitMessage = {
+    id: string;
+    from: string;
+    to: string;
+    body: string;
+    status: (typeof messageStatuses)[number];
+    reason: string | null;
+    createdAtMs: number;
+    updatedAtMs: number;
+};
+type MessageSendRequest = {
+    cockpitId: string;
+    from: string;
+    to: string;
+    body: string;
+};
+type MessageListRequest = {
+    cockpitId: string;
+};
+type MessageActionRequest = {
+    cockpitId: string;
+    messageId: string;
+};
+export declare function messageSend(req: MessageSendRequest): Promise<CockpitMessage>;
+export declare function messageList(req: MessageListRequest): Promise<CockpitMessage[]>;
+export declare function messageDeliver(req: MessageActionRequest): Promise<CockpitMessage>;
+export declare function messageCancel(req: MessageActionRequest): Promise<CockpitMessage>;
+export {};
+
+src/mvpBootstrap.d.ts
+type BootstrapValues = {
+    taskId: string;
+    member: string;
+    cwd: string;
+};
+type CockpitBootstrapSearchParams = {
+    pty?: string;
+    agent?: string;
+    cwd?: string;
+};
+export declare function buildCockpitSearchParams(values: BootstrapValues): CockpitBootstrapSearchParams;
+export declare function buildCockpitSearch(values: BootstrapValues): string;
+export {};
+
+src/nodeActivityApi.d.ts
+declare const nodeActivityStates: readonly ["input_wait", "running", "error", "exited"];
+export type NodeActivityState = (typeof nodeActivityStates)[number];
+export type NodeActivity = {
+    cockpitId: string;
+    nodeId: string;
+    ptyId: string;
+    state: NodeActivityState;
+    ended: boolean;
+    exitCode: number | null;
+    updatedAtMs: number;
+};
+type NodeActivityListRequest = {
+    cockpitId: string;
+};
+export declare function parseNodeActivity(payload: unknown, path?: string): NodeActivity;
+export declare function nodeActivityList(req: NodeActivityListRequest): Promise<NodeActivity[]>;
+/** Adds updates to a list, keeping the latest activity of each node. */
+export declare function mergeNodeActivities(current: NodeActivity[], updates: NodeActivity[]): NodeActivity[];
+export {};
+
+src/parse.d.ts
+type PayloadParser = {
+    fail: (message: string) => never;
+    asRecord: (value: unknown, path: string) => Record<string, unknown>;
+    asArray: (value: unknown, path: string) => unknown[];
+    asString: (value: unknown, path: string) => string;
+    asStringOrNull: (value: unknown, path: string) => string | null;
+    asBoolean: (value: unknown, path: string) => boolean;
+    asNumber: (value: unknown, path: string) => number;
+    asOneOf: <const T extends string>(value: unknown, options: readonly T[], path: string) => T;
+};
+export declare function createPayloadParser(contextLabel: string): PayloadParser;
+export {};
+
+src/projectApi.d.ts
+type ProjectStatus = {
+    root: string | null;
+    error: string | null;
+};
+type ProjectSelectRequest = {
+    path: string;
+};
+type ProjectSelectResponse = {
+    root: string;
+    restartRequired: boolean;
+};
+export declare function projectStatus(): Promise<ProjectStatus>;
+export declare function projectSelect(req: ProjectSelectRequest): Promise<ProjectSelectResponse>;
+export {};
+
+src/providerApi.d.ts
+export declare function providerSnapshot(sessionId: string | null): Promise<{
+    meters: {
+        rate: number | null;
+        warning: boolean;
+        key: string;
+        provider: string;
+        binary: string;
+        remaining: number;
+        label: string;
+        observed: number;
+        start: number;
+        reset: number;
+    }[];
+    sessions: {
+        id: string;
+        cwd: string;
+        pid: number;
+        status: "running" | "stale" | "unknown";
+    }[];
+    events: string[];
+}>;
+
+src/ptyApi.d.ts
+export type PtyCreateRequest = {
+    cockpitId: string;
+    nodeId: string;
+    cols: number;
+    rows: number;
+    cwd?: string;
+    taskId?: string;
+    member?: string;
+};
+type PtyCreateResponse = {
+    id: string;
+    scrollback: string;
+    seq: number;
+};
+export type PtyOutput = {
+    id: string;
+    seq: number;
+    data: string;
+};
+export type PtyWriteRequest = {
+    id: string;
+    data: string;
+};
+export type PtyResizeRequest = {
+    id: string;
+    cols: number;
+    rows: number;
+};
+export type PtyCloseRequest = {
+    id: string;
+};
+export declare function parsePtyOutput(payload: unknown): PtyOutput;
+export declare function ptyCreate(req: PtyCreateRequest): Promise<PtyCreateResponse>;
+export declare function ptyWrite(req: PtyWriteRequest): Promise<void>;
+export declare function ptyResize(req: PtyResizeRequest): Promise<void>;
+export declare function ptyClose(req: PtyCloseRequest): Promise<void>;
+export {};
+
+src/ptyContext.d.ts
+import type { CockpitNode } from "./cockpitApi";
+export type CockpitRouteSearch = {
+    pty?: string;
+    task_id?: string;
+    taskId?: string;
+    agent?: string;
+    member?: string;
+    cwd?: string;
+};
+export type LaunchContext = {
+    nodeId: string;
+    cwd?: string;
+    taskId?: string;
+    member?: string;
+};
+/** Assigns the launch options in the URL to the node they name, or to the leader. */
+export declare function resolveLaunchContext(search: CockpitRouteSearch, nodes: CockpitNode[]): LaunchContext | null;
+
+src/queryClient.d.ts
+import { QueryClient } from "@tanstack/react-query";
+export declare const queryClient: QueryClient;
+
+src/router.d.ts
+import { createMemoryHistory } from "@tanstack/react-router";
+import type { CockpitRouteSearch } from "./ptyContext";
+declare function validateCockpitSearch(search: Record<string, unknown>): CockpitRouteSearch;
+export declare function createAppRouter(history?: ReturnType<typeof createMemoryHistory>): import("@tanstack/router-core").RouterCore<import("@tanstack/router-core").Route<import("@tanstack/react-router").Register, any, "/", "/", string, "__root__", undefined, {}, {}, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, readonly [import("@tanstack/react-router").Route<unknown, import("@tanstack/react-router").RootRoute<import("@tanstack/react-router").Register, undefined, {}, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, "/", "/", string, "/", undefined, import("@tanstack/router-core").ResolveParams<"/">, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, import("@tanstack/react-router").Route<unknown, import("@tanstack/react-router").RootRoute<import("@tanstack/react-router").Register, undefined, {}, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, "/bootstrap", "/bootstrap", string, "/bootstrap", undefined, import("@tanstack/router-core").ResolveParams<"/bootstrap">, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, import("@tanstack/react-router").Route<unknown, import("@tanstack/react-router").RootRoute<import("@tanstack/react-router").Register, undefined, {}, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, "/agent-cockpit/$cockpit_id", "/agent-cockpit/$cockpit_id", string, "/agent-cockpit/$cockpit_id", typeof validateCockpitSearch, import("@tanstack/router-core").ResolveParams<"/agent-cockpit/$cockpit_id">, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, import("@tanstack/react-router").Route<unknown, import("@tanstack/react-router").RootRoute<import("@tanstack/react-router").Register, undefined, {}, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, "/cockpit", "/cockpit", string, "/cockpit", undefined, import("@tanstack/router-core").ResolveParams<"/cockpit">, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, import("@tanstack/react-router").Route<unknown, import("@tanstack/react-router").RootRoute<import("@tanstack/react-router").Register, undefined, {}, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, "/agent-cockpit/$cockpit_id/settings", "/agent-cockpit/$cockpit_id/settings", string, "/agent-cockpit/$cockpit_id/settings", undefined, import("@tanstack/router-core").ResolveParams<"/agent-cockpit/$cockpit_id/settings">, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, import("@tanstack/react-router").Route<unknown, import("@tanstack/react-router").RootRoute<import("@tanstack/react-router").Register, undefined, {}, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, "/settings", "/settings", string, "/settings", undefined, import("@tanstack/router-core").ResolveParams<"/settings">, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, import("@tanstack/react-router").Route<unknown, import("@tanstack/react-router").RootRoute<import("@tanstack/react-router").Register, undefined, {}, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, "/agent-cockpit/$cockpit_id/tasks", "/agent-cockpit/$cockpit_id/tasks", string, "/agent-cockpit/$cockpit_id/tasks", undefined, import("@tanstack/router-core").ResolveParams<"/agent-cockpit/$cockpit_id/tasks">, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, import("@tanstack/react-router").Route<unknown, import("@tanstack/react-router").RootRoute<import("@tanstack/react-router").Register, undefined, {}, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, "/agent-cockpit/$cockpit_id/messages", "/agent-cockpit/$cockpit_id/messages", string, "/agent-cockpit/$cockpit_id/messages", undefined, import("@tanstack/router-core").ResolveParams<"/agent-cockpit/$cockpit_id/messages">, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, import("@tanstack/react-router").Route<unknown, import("@tanstack/react-router").RootRoute<import("@tanstack/react-router").Register, undefined, {}, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, "/agent-cockpit/$cockpit_id/worktrees", "/agent-cockpit/$cockpit_id/worktrees", string, "/agent-cockpit/$cockpit_id/worktrees", undefined, import("@tanstack/router-core").ResolveParams<"/agent-cockpit/$cockpit_id/worktrees">, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>], unknown, unknown, unknown, undefined>, "never", false, import("@tanstack/history").RouterHistory, Record<string, any>>;
+export declare const router: import("@tanstack/router-core").RouterCore<import("@tanstack/router-core").Route<import("@tanstack/react-router").Register, any, "/", "/", string, "__root__", undefined, {}, {}, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, readonly [import("@tanstack/react-router").Route<unknown, import("@tanstack/react-router").RootRoute<import("@tanstack/react-router").Register, undefined, {}, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, "/", "/", string, "/", undefined, import("@tanstack/router-core").ResolveParams<"/">, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, import("@tanstack/react-router").Route<unknown, import("@tanstack/react-router").RootRoute<import("@tanstack/react-router").Register, undefined, {}, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, "/bootstrap", "/bootstrap", string, "/bootstrap", undefined, import("@tanstack/router-core").ResolveParams<"/bootstrap">, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, import("@tanstack/react-router").Route<unknown, import("@tanstack/react-router").RootRoute<import("@tanstack/react-router").Register, undefined, {}, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, "/agent-cockpit/$cockpit_id", "/agent-cockpit/$cockpit_id", string, "/agent-cockpit/$cockpit_id", typeof validateCockpitSearch, import("@tanstack/router-core").ResolveParams<"/agent-cockpit/$cockpit_id">, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, import("@tanstack/react-router").Route<unknown, import("@tanstack/react-router").RootRoute<import("@tanstack/react-router").Register, undefined, {}, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, "/cockpit", "/cockpit", string, "/cockpit", undefined, import("@tanstack/router-core").ResolveParams<"/cockpit">, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, import("@tanstack/react-router").Route<unknown, import("@tanstack/react-router").RootRoute<import("@tanstack/react-router").Register, undefined, {}, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, "/agent-cockpit/$cockpit_id/settings", "/agent-cockpit/$cockpit_id/settings", string, "/agent-cockpit/$cockpit_id/settings", undefined, import("@tanstack/router-core").ResolveParams<"/agent-cockpit/$cockpit_id/settings">, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, import("@tanstack/react-router").Route<unknown, import("@tanstack/react-router").RootRoute<import("@tanstack/react-router").Register, undefined, {}, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, "/settings", "/settings", string, "/settings", undefined, import("@tanstack/router-core").ResolveParams<"/settings">, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, import("@tanstack/react-router").Route<unknown, import("@tanstack/react-router").RootRoute<import("@tanstack/react-router").Register, undefined, {}, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, "/agent-cockpit/$cockpit_id/tasks", "/agent-cockpit/$cockpit_id/tasks", string, "/agent-cockpit/$cockpit_id/tasks", undefined, import("@tanstack/router-core").ResolveParams<"/agent-cockpit/$cockpit_id/tasks">, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, import("@tanstack/react-router").Route<unknown, import("@tanstack/react-router").RootRoute<import("@tanstack/react-router").Register, undefined, {}, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, "/agent-cockpit/$cockpit_id/messages", "/agent-cockpit/$cockpit_id/messages", string, "/agent-cockpit/$cockpit_id/messages", undefined, import("@tanstack/router-core").ResolveParams<"/agent-cockpit/$cockpit_id/messages">, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, import("@tanstack/react-router").Route<unknown, import("@tanstack/react-router").RootRoute<import("@tanstack/react-router").Register, undefined, {}, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>, "/agent-cockpit/$cockpit_id/worktrees", "/agent-cockpit/$cockpit_id/worktrees", string, "/agent-cockpit/$cockpit_id/worktrees", undefined, import("@tanstack/router-core").ResolveParams<"/agent-cockpit/$cockpit_id/worktrees">, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, import("@tanstack/router-core").AnyContext, {}, undefined, unknown, unknown, unknown, unknown, undefined>], unknown, unknown, unknown, undefined>, "never", false, import("@tanstack/history").RouterHistory, Record<string, any>>;
+declare module "@tanstack/react-router" {
+    interface Register {
+        router: typeof router;
+    }
+}
+export {};
+
+src/routes/CockpitListRoute.d.ts
+export declare function CockpitListRoute(): import("react").JSX.Element;
+
+src/routes/HomeRoute.d.ts
+export declare function HomeRoute(): import("react").JSX.Element;
+
+src/routes/MessagesRoute.d.ts
+export declare function MessagesRoute(): import("react").JSX.Element;
+
+src/routes/MvpRoute.d.ts
+export declare function MvpRoute(): import("react").JSX.Element;
+
+src/routes/SettingsRoute.d.ts
+export declare function SettingsRoute(): import("react").JSX.Element;
+
+src/routes/TaskLifecycleRoute.d.ts
+export declare function TaskLifecycleRoute(): import("react").JSX.Element;
+
+src/routes/WorktreeManagerRoute.d.ts
+export declare function WorktreeManagerRoute(): import("react").JSX.Element;
+
+src/routes/cockpitListModel.d.ts
+import type { NewCockpitDocument } from "../cockpitApi";
+export declare function buildNewCockpitDocument(now?: Date): NewCockpitDocument;
+export declare function filterCockpits<T extends NewCockpitDocument>(rows: T[], query: string): T[];
+
+src/taskLifecycleApi.d.ts
+export declare const lifecycleStates: readonly ["sent", "ack", "in_progress", "done", "failed"];
+export type LifecycleState = (typeof lifecycleStates)[number];
+type LifecycleDecision = "applied" | "duplicate" | "stale";
+type TaskRegistrationRequest = {
+    taskId: string;
+    member: string;
+    title?: string;
+    dedupeKey?: string;
+};
+type TaskLifecycleTransitionRequest = {
+    taskId: string;
+    member: string;
+    state: LifecycleState;
+    messageId?: string;
+    dedupeKey?: string;
+    source?: string;
+};
+type TaskLifecycleLookupRequest = {
+    taskId: string;
+    member: string;
+};
+type LifecycleStateQueryRequest = {
+    taskId: string;
+    member: string;
+};
+export type TaskLifecycleSnapshot = {
+    taskId: string;
+    member: string;
+    title: string | null;
+    dedupeKey: string | null;
+    state: LifecycleState | null;
+    lastEventId: string | null;
+    updatedAtMs: number | null;
+    historyLen: number;
+};
+type LifecycleStateResponse = {
+    taskId: string;
+    member: string;
+    state: LifecycleState;
+    lastEventId: string | null;
+    updatedAtMs: number;
+    historyLen: number;
+};
+type LifecycleIngestResponse = {
+    decision: LifecycleDecision;
+    taskId: string;
+    member: string;
+    currentState: LifecycleState;
+    eventKey: string;
+    updatedAtMs: number;
+};
+export declare function parseLifecycleIngestResponse(payload: unknown): LifecycleIngestResponse;
+export declare function taskRegisterDefinition(req: TaskRegistrationRequest): Promise<TaskLifecycleSnapshot>;
+export declare function taskTransitionLifecycle(req: TaskLifecycleTransitionRequest): Promise<TaskLifecycleSnapshot>;
+export declare function taskGetLifecycle(req: TaskLifecycleLookupRequest): Promise<TaskLifecycleSnapshot>;
+export declare function monitoringGetLifecycleState(req: LifecycleStateQueryRequest): Promise<LifecycleStateResponse | null>;
+export {};
+
+src/worktreeApi.d.ts
+type WorktreeCreateRequest = {
+    branch: string;
+    basedir: string;
+    hook?: string;
+    copyignored?: boolean;
+};
+type WorktreeOpenRequest = WorktreeCreateRequest & {
+    deletehook?: string;
+};
+type WorktreeCloseRequest = {
+    branch: string;
+    basedir: string;
+};
+type WorktreeDeleteRequest = {
+    branch: string;
+    basedir: string;
+    deletehook?: string;
+    force?: boolean;
+};
+type WorktreeListRequest = {
+    basedir: string;
+};
+type WorktreeLifecycleResponse = {
+    branch: string;
+    worktreeDir: string;
+    title: string;
+    created: boolean;
+    exists: boolean;
+    opened: boolean;
+};
+type WorktreeRemovalResponse = {
+    branch: string;
+    worktreeDir: string;
+    title: string;
+    removed: boolean;
+};
+export type WorktreeListItem = {
+    branch: string;
+    worktreeDir: string;
+    title: string;
+    opened: boolean;
+    exists: boolean;
+};
+export declare function worktreeCreate(req: WorktreeCreateRequest): Promise<WorktreeLifecycleResponse>;
+export declare function worktreeOpen(req: WorktreeOpenRequest): Promise<WorktreeLifecycleResponse>;
+export declare function worktreeClose(req: WorktreeCloseRequest): Promise<WorktreeRemovalResponse>;
+export declare function worktreeDelete(req: WorktreeDeleteRequest): Promise<WorktreeRemovalResponse>;
+export declare function worktreeList(req: WorktreeListRequest): Promise<WorktreeListItem[]>;
+export {};

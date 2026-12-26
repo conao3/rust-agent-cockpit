@@ -1,0 +1,83 @@
+{
+  "base": "659a0ab8397584a3df192a155435e79b6bec345f",
+  "stage": 1,
+  "method": "Static review plus independent temporary Rust probes for A1 and A2 after baseline measurement. All findings await Stage 2.",
+  "findings": [
+    {
+      "id": "A1",
+      "kind": "bug",
+      "severity": "high",
+      "title": "A restart loses a partially read lifecycle event",
+      "locations": [
+        "src-tauri/src/monitoring/runner.rs:162-169",
+        "src-tauri/src/monitoring/runner.rs:318-397",
+        "src-tauri/src/monitoring/runner.rs:441-568"
+      ],
+      "evidence": "The saved offset includes bytes still in pending. Only offsets survive restart. The split-line test reuses one cursor throughout.",
+      "reproduce": "Repeat the existing split CRLF test. After cycle 2 reconstruct the cursor as run_runner_loop does from read_runner_offsets before appending split_line_part2. The suffix alone fails JSON parsing and the expected hook is missing.",
+      "recommendation": "Persist the boundary before pending bytes while retaining the live cursor position. Verify exactly one hook with and without restart.",
+      "observed": "After seeding and reading a partial member record under logs/codex/CON-1/new.jsonl, completing it with state sent produced zero events from the restored offsets versus one with the live cursor."
+    },
+    {
+      "id": "A2",
+      "kind": "bug",
+      "severity": "high",
+      "title": "Whitespace aliases of one cockpit can overwrite newer queue entries",
+      "locations": [
+        "src-tauri/src/cockpit.rs:202-232",
+        "src-tauri/src/messaging.rs:179-180",
+        "src-tauri/src/messaging.rs:226-265",
+        "src-tauri/src/messaging.rs:293-329"
+      ],
+      "evidence": "The state directory uses the trimmed ID. The in-memory document map uses the original list or cancel ID. Send uses the normalized document ID.",
+      "reproduce": "With one broker send A to member-a in default, list using ' default ', send B in default, then cancel A using ' default '. A fresh broker reads the stale alias snapshot with A cancelled and B missing.",
+      "recommendation": "Validate and canonicalize the ID before all cache, persistence and notification operations. Compare both aliases and a fresh broker after cancellation.",
+      "observed": "The canonical cache returned A and B pending. A fresh broker read only A cancelled."
+    },
+    {
+      "id": "A3",
+      "kind": "bug",
+      "severity": "high",
+      "title": "Terminal startup proceeds after saving the selected agent fails",
+      "locations": [
+        "src/App.tsx:77-99",
+        "src/components/EmbeddedTerminal.tsx:108-119",
+        "src-tauri/src/launch.rs:22-42"
+      ],
+      "evidence": "Both promise handlers resolve to undefined. The terminal awaits that promise, then calls pty_create. Launch reads the old persisted agent. The optimistic cache retains the new choice.",
+      "reproduce": "Change an existing node from agent A to B with no live session. Reject cockpit_save before persistence, then open its terminal. Check that pty_create still runs while disk specifies A.",
+      "recommendation": "Expose a handled save result to bootstrap and stop launch on failure. Verify recovery after a successful retry."
+    },
+    {
+      "id": "A4",
+      "kind": "bug",
+      "severity": "medium",
+      "title": "Distinct directed edges can generate the same ID",
+      "locations": [
+        "src/cockpitGraph.ts:24-38",
+        "src/App.tsx:111-115",
+        "src-tauri/src/cockpit.rs:202-218",
+        "src-tauri/src/cockpit.rs:308-335"
+      ],
+      "evidence": "Hyphens are legal in node IDs. canConnect checks endpoints only. The backend rejects duplicate edge IDs.",
+      "reproduce": "In a valid graph with nodes a, b--c, a--b and c, connect a to b--c then a--b to c. Both edges receive a--b--c. Saving the second fails.",
+      "recommendation": "Allocate an unused edge ID, including when imported edges already occupy the generated ID. Preserve existing IDs."
+    },
+    {
+      "id": "A5",
+      "kind": "test_gap",
+      "severity": "low",
+      "title": "The load-or-save failure test exercises only save",
+      "locations": [
+        "src/App.test.tsx:51-62",
+        "src/App.test.tsx:196-203",
+        "src/App.tsx:39-55"
+      ],
+      "evidence": "renderApp waits for a loaded node before installing the rejection. The load error branch cannot run during that initial request.",
+      "reproduce": "Trace the mock call order. cockpit_get resolves before mockRejectedValue and the Add node action triggers cockpit_save.",
+      "recommendation": "Keep the save assertion. Cover load failure separately by rejecting cockpit_get before rendering and waiting for the alert instead of the node."
+    }
+  ],
+  "purge_candidates": [],
+  "sleep_candidates": []
+}
