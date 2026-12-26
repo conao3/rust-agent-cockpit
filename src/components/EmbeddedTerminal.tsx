@@ -23,7 +23,7 @@ export function EmbeddedTerminal({
 }: EmbeddedTerminalProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [status, setStatus] = useState("Opening terminal...");
-  const { cockpitId, whenSaved } = useCockpitSession();
+  const { cockpitId } = useCockpitSession();
   const { createPty, writePty, resizePty } = usePtyMutations();
 
   useEffect(() => {
@@ -105,8 +105,6 @@ export function EmbeddedTerminal({
         }
         detachEvent = unlisten;
 
-        await whenSaved();
-        if (disposed) return;
         const session = await createPty({
           cockpitId,
           nodeId,
@@ -153,17 +151,7 @@ export function EmbeddedTerminal({
       detachEvent = undefined;
       terminal.dispose();
     };
-  }, [
-    cockpitId,
-    nodeId,
-    cwd,
-    taskId,
-    member,
-    whenSaved,
-    createPty,
-    writePty,
-    resizePty,
-  ]);
+  }, [cockpitId, nodeId, cwd, taskId, member, createPty, writePty, resizePty]);
 
   return (
     <div className="nodrag nowheel nopan">

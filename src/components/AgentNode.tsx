@@ -4,6 +4,7 @@ import type { CockpitNode } from "../cockpitApi";
 import { useCockpitSession } from "../cockpitSession";
 import { usePtyMutations } from "../hooks/usePtyMutations";
 import type { NodeActivityState } from "../nodeActivityApi";
+import type { LaunchContext } from "../ptyContext";
 import { EmbeddedTerminal } from "./EmbeddedTerminal";
 
 export type AgentNodeData = Omit<CockpitNode, "id" | "position"> & {
@@ -41,6 +42,36 @@ const notStartedStyle = {
 const nodeButtonClass =
   "nodrag rounded border border-slate-600 px-2 py-0.5 text-[10px] text-slate-200 hover:border-cyan-300 hover:text-cyan-100";
 
+const launchFields = ["agentId", "cwd", "taskId", "member"] as const;
+
+type NodeTerminalProps = {
+  nodeId: string;
+  canOpen: boolean;
+  launch: LaunchContext | null;
+};
+
+/** Stays open once opened, so a later edit does not detach a running session. */
+function NodeTerminal({ nodeId, canOpen, launch }: NodeTerminalProps) {
+  const [opened, setOpened] = useState(canOpen);
+  if (canOpen && !opened) setOpened(true);
+
+  if (!opened) {
+    return (
+      <div role="status" className="px-3 py-1 text-xs text-slate-400">
+        Waiting for this node to be saved...
+      </div>
+    );
+  }
+  return (
+    <EmbeddedTerminal
+      nodeId={nodeId}
+      cwd={launch?.cwd}
+      taskId={launch?.taskId}
+      member={launch?.member}
+    />
+  );
+}
+
 export function AgentNode({
   id,
   data,
@@ -48,7 +79,7 @@ export function AgentNode({
   isConnectable,
 }: NodeProps<AgentNodeData>) {
   const { setNodes } = useReactFlow<AgentNodeData>();
-  const { activities, launch } = useCockpitSession();
+  const { activities, launch, savedNodes } = useCockpitSession();
   const { closePty } = usePtyMutations();
   const [opened, setOpened] = useState(data.expanded);
   const [generation, setGeneration] = useState(0);
@@ -57,6 +88,12 @@ export function AgentNode({
   const activity = activities.find((entry) => entry.nodeId === id);
   const style = activity ? activityStyles[activity.state] : notStartedStyle;
   const override = launch?.nodeId === id ? launch : null;
+
+  const savedNode = savedNodes?.find((entry) => entry.id === id);
+  const isSaved =
+    savedNode !== undefined &&
+    launchFields.every((field) => savedNode[field] === data[field]);
+  const isRunning = activity !== undefined && !activity.ended;
 
   function toggle() {
     setOpened(true);
@@ -139,12 +176,11 @@ export function AgentNode({
       ) : null}
       {opened ? (
         <div className={data.expanded ? "bg-[#0a0a0a]" : "hidden"}>
-          <EmbeddedTerminal
+          <NodeTerminal
             key={generation}
             nodeId={id}
-            cwd={override?.cwd}
-            taskId={override?.taskId}
-            member={override?.member}
+            canOpen={isSaved || isRunning}
+            launch={override}
           />
         </div>
       ) : null}

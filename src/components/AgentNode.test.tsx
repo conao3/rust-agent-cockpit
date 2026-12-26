@@ -9,6 +9,7 @@ import {
 } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { CockpitNode } from "../cockpitApi";
 import { CockpitSessionContext } from "../cockpitSession";
 import type { NodeActivity } from "../nodeActivityApi";
 import type { LaunchContext } from "../ptyContext";
@@ -63,18 +64,29 @@ const activity = {
   updatedAtMs: 1,
 } satisfies NodeActivity;
 
-const whenSaved = () => Promise.resolve();
+const savedNode = {
+  id: "fixture",
+  label: "Fixture agent",
+  role: "member",
+  position: { x: 0, y: 0 },
+  agentId: null,
+  cwd: null,
+  taskId: null,
+  member: null,
+} satisfies CockpitNode;
 
 type FixtureProps = {
   activities?: NodeActivity[];
   launch?: LaunchContext | null;
   expanded?: boolean;
+  savedNodes?: CockpitNode[] | null;
 };
 
 function Fixture({
   activities = [],
   launch = null,
   expanded = true,
+  savedNodes = [savedNode],
 }: FixtureProps) {
   const [node, setNode] = useState<FlowNode>({
     id: "fixture",
@@ -94,7 +106,7 @@ function Fixture({
   );
   return (
     <CockpitSessionContext.Provider
-      value={{ cockpitId: "team", activities, launch, whenSaved }}
+      value={{ cockpitId: "team", activities, launch, savedNodes }}
     >
       <AgentNode
         id="fixture"
@@ -244,6 +256,29 @@ describe("agent terminal", () => {
     expect(screen.queryByRole("button", { name: "terminate" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "restart" }));
     await waitFor(() => expect(callsOf("pty_create")).toHaveLength(2));
+  });
+
+  it.each([
+    ["is not saved", []],
+    ["was saved with another agent", [{ ...savedNode, agentId: "claude" }]],
+    ["is being saved", null],
+  ])("starts only after saving a node that %s", async (_case, savedNodes) => {
+    const node = openNode({ savedNodes });
+    await screen.findByText("Waiting for this node to be saved...");
+    expect(callsOf("pty_create")).toHaveLength(0);
+
+    node.update({ savedNodes: [{ ...savedNode, position: { x: 9, y: 9 } }] });
+    await screen.findByText("Terminal attached");
+    expect(callsOf("pty_create")).toHaveLength(1);
+
+    node.update({ savedNodes });
+    expect(screen.getByText("Terminal attached")).toBeTruthy();
+    expect(mocks.dispose).not.toHaveBeenCalled();
+  });
+
+  it("attaches to a running session of an unsaved node", async () => {
+    openNode({ savedNodes: [], activities: [activity] });
+    await screen.findByText("Terminal attached");
   });
 
   it("releases a late listener without starting a terminal", async () => {

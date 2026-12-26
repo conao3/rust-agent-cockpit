@@ -39,6 +39,19 @@ pub(crate) struct MonitoringRunnerCursor {
     pub(crate) history_skipped: bool,
 }
 
+impl MonitoringRunnerCursor {
+    /// Pending bytes live only in memory, so a restart has to read them again.
+    fn resume_offsets(&self) -> HashMap<String, u64> {
+        self.offsets
+            .iter()
+            .map(|(key, offset)| {
+                let pending = self.pending.get(key).map_or(0, Vec::len);
+                (key.clone(), offset.saturating_sub(pending as u64))
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct MonitoringRunnerOffsets {
     pub(crate) files: HashMap<String, u64>,
@@ -391,7 +404,7 @@ impl MonitoringManager {
         write_runner_offsets(
             offsets_path,
             &MonitoringRunnerOffsets {
-                files: cursor.offsets.clone(),
+                files: cursor.resume_offsets(),
             },
         )?;
         Ok(processed_events)
@@ -588,6 +601,64 @@ mod tests {
         .unwrap();
         assert_eq!(cycle(), 1);
         assert_eq!(cycle(), 0);
+    }
+
+    fn run_after_restart(input_dir: &Path, offsets_path: &Path) -> usize {
+        let mut cursor = MonitoringRunnerCursor {
+            offsets: read_runner_offsets(offsets_path).files,
+            ..MonitoringRunnerCursor::default()
+        };
+        MonitoringManager::default()
+            .run_runner_cycle_with_emit(input_dir, offsets_path, &mut cursor, |_| {}, |_| {})
+            .unwrap()
+    }
+
+    #[test]
+    fn restart_resumes_at_the_start_of_a_partially_read_line() {
+        let padding = "x".repeat(1000);
+        let line =
+            format!("{{\"member\":\"MemberA\",\"state\":\"sent\",\"text\":\"{padding}\"}}\n");
+        let backlog_lines = RUNNER_MAX_READ_BYTES_PER_FILE as usize / line.len() + 1;
+        let backlog = line.repeat(backlog_lines);
+        for (first_write, second_write, total) in [
+            (&line[..10], &line[10..], 1),
+            (backlog.as_str(), "", backlog_lines),
+        ] {
+            let root = TempDirGuard::new("runner-restart");
+            let input_dir = root.join("logs/codex");
+            let offsets_path = root.join("logs/monitoring/runner-offsets.json");
+            let file = input_dir.join("CON-1/session.jsonl");
+            fs::create_dir_all(input_dir.join("CON-1")).unwrap();
+            fs::write(&file, "").unwrap();
+            assert_eq!(run_after_restart(&input_dir, &offsets_path), 0);
+
+            let mut handle = OpenOptions::new().append(true).open(&file).unwrap();
+            handle.write_all(first_write.as_bytes()).unwrap();
+            let before_restart = run_after_restart(&input_dir, &offsets_path);
+            assert_eq!(before_restart, total - 1);
+            handle.write_all(second_write.as_bytes()).unwrap();
+            assert_eq!(run_after_restart(&input_dir, &offsets_path), 1);
+            assert_eq!(run_after_restart(&input_dir, &offsets_path), 0);
+        }
+    }
+
+    #[test]
+    fn restart_does_not_reread_a_discarded_long_line() {
+        let root = TempDirGuard::new("runner-long-line");
+        let input_dir = root.join("logs/codex");
+        let offsets_path = root.join("logs/monitoring/runner-offsets.json");
+        let file = input_dir.join("session.jsonl");
+        fs::create_dir_all(&input_dir).unwrap();
+        fs::write(&file, "").unwrap();
+        run_after_restart(&input_dir, &offsets_path);
+
+        let long_line = vec![b'x'; RUNNER_MAX_PENDING_LINE_BYTES + 1];
+        fs::write(&file, &long_line).unwrap();
+        assert_eq!(run_after_restart(&input_dir, &offsets_path), 0);
+        assert_eq!(
+            read_runner_offsets(&offsets_path).files[&file.to_string_lossy().to_string()],
+            long_line.len() as u64
+        );
     }
 
     #[test]

@@ -17,6 +17,10 @@ const mocks = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: mocks.listen }));
 
+vi.mock("./components/EmbeddedTerminal", () => ({
+  EmbeddedTerminal: () => <div>terminal opened</div>,
+}));
+
 const common = { agentId: null, cwd: null, taskId: null, member: null };
 const cockpit: CockpitDocument = {
   id: "team",
@@ -49,13 +53,13 @@ function savedCockpits(): CockpitDocument[] {
     .map(([, args]) => args.req.cockpit);
 }
 
-async function renderApp() {
+function createClient() {
+  return new QueryClient({ defaultOptions: { queries: { retry: false } } });
+}
+
+async function renderApp(client = createClient()) {
   render(
-    <QueryClientProvider
-      client={
-        new QueryClient({ defaultOptions: { queries: { retry: false } } })
-      }
-    >
+    <QueryClientProvider client={client}>
       <App cockpitId="team" search={{}} />
     </QueryClientProvider>,
   );
@@ -191,6 +195,68 @@ describe("cockpit graph", () => {
           .classList.contains("border-amber-400"),
       ).toBe(true),
     );
+  });
+
+  it("keeps a failed save visible after navigation and launches once it is stored", async () => {
+    const respond = mocks.invoke.getMockImplementation();
+    const client = createClient();
+    select(await renderApp(client));
+    const form = await screen.findByRole("form", { name: "node settings" });
+    await within(form).findByRole("option", { name: "Claude" });
+    mocks.invoke.mockImplementation(async (command, args) => {
+      if (command === "cockpit_save") throw new Error("disk full");
+      return respond?.(command, args);
+    });
+    fireEvent.change(within(form).getByLabelText("agent"), {
+      target: { value: "claude" },
+    });
+    fireEvent.submit(form);
+    await screen.findByRole("alert");
+
+    cleanup();
+    const boss = await renderApp(client);
+    expect(screen.getByRole("alert").textContent).toContain("disk full");
+    expect(boss.textContent).toContain("claude");
+    fireEvent.click(within(boss).getByText("terminal"));
+    expect(boss.textContent).toContain("Waiting for this node to be saved");
+    const helper = screen.getByTestId("agent-node-helper");
+    fireEvent.click(within(helper).getByText("terminal"));
+    expect(helper.textContent).toContain("terminal opened");
+
+    mocks.invoke.mockImplementation(respond ?? (() => undefined));
+    fireEvent.click(screen.getByRole("button", { name: "add node" }));
+    await within(boss).findByText("terminal opened");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(savedCockpits().pop()?.nodes[0].agentId).toBe("claude");
+  });
+
+  it("keeps a queued edit when an earlier save fails", async () => {
+    const saves: { resolve: () => void; reject: (error: Error) => void }[] = [];
+    const respond = mocks.invoke.getMockImplementation();
+    mocks.invoke.mockImplementation((command, args) =>
+      command === "cockpit_save"
+        ? new Promise((resolve, reject) => {
+            saves.push({ resolve: () => resolve(args.req.cockpit), reject });
+          })
+        : respond?.(command, args),
+    );
+    const client = createClient();
+    await renderApp(client);
+    const add = screen.getByRole("button", { name: "add node" });
+    fireEvent.click(add);
+    fireEvent.click(add);
+    await waitFor(() => expect(saves).toHaveLength(1));
+    await act(async () => saves[0].reject(new Error("disk full")));
+    await waitFor(() => expect(saves).toHaveLength(2));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    cleanup();
+    await renderApp(client);
+    const added = screen.getByTestId("agent-node-agent-4");
+    fireEvent.click(within(added).getByText("terminal"));
+    expect(added.textContent).toContain("Waiting for this node to be saved");
+    await act(async () => saves[1].resolve());
+    await within(added).findByText("terminal opened");
   });
 
   it("reports a cockpit that cannot be loaded or saved", async () => {

@@ -1,6 +1,12 @@
 import { ProviderPanel } from "./components/ProviderPanel";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useMemo, useRef, useState } from "react";
+import {
+  skipToken,
+  useIsMutating,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { useMemo, useState } from "react";
 import ReactFlow, {
   Background,
   Controls,
@@ -53,22 +59,34 @@ function App({ cockpitId, search }: AppProps) {
   if (!data) {
     return <div className="p-6 text-sm text-slate-400">Loading cockpit...</div>;
   }
-  return <CockpitGraph initial={data} search={search} />;
+  return <CockpitGraph saved={data} search={search} />;
 }
 
+/** Edits the backend has not stored yet, kept while the graph is unmounted. */
+type CockpitDraft = {
+  cockpit: CockpitDocument;
+  error: string | null;
+};
+
 type CockpitGraphProps = {
-  initial: CockpitDocument;
+  saved: CockpitDocument;
   search: CockpitRouteSearch;
 };
 
-function CockpitGraph({ initial, search }: CockpitGraphProps) {
-  const cockpitId = initial.id;
+function CockpitGraph({ saved, search }: CockpitGraphProps) {
+  const cockpitId = saved.id;
   const queryClient = useQueryClient();
+  const draftKey = ["cockpit", cockpitId, "draft"] as const;
+  const { data: draft } = useQuery<CockpitDraft | null>({
+    queryKey: draftKey,
+    queryFn: skipToken,
+  });
+  const current = draft?.cockpit ?? saved;
   const [nodes, setNodes, onNodesChange] = useNodesState(
-    initial.nodes.map(toFlowNode),
+    current.nodes.map(toFlowNode),
   );
   const [edges, setEdges, onEdgesChange] = useEdgesState(
-    initial.edges.map(toFlowEdge),
+    current.edges.map(toFlowEdge),
   );
   const activities = useNodeActivities(cockpitId);
   const { data: settings } = useQuery({
@@ -76,31 +94,42 @@ function CockpitGraph({ initial, search }: CockpitGraphProps) {
     queryFn: () => agentSettingsGet({ cockpitId }),
   });
 
-  const { mutateAsync: save, error: saveError } = useMutation({
+  const saveKey = ["cockpitSave", cockpitId] as const;
+  const isSaving = useIsMutating({ mutationKey: saveKey }) > 0;
+
+  function setDraft(next: CockpitDraft | null) {
+    queryClient.setQueryData<CockpitDraft | null>(draftKey, next);
+  }
+
+  function isLatestSave() {
+    return queryClient.isMutating({ mutationKey: saveKey }) === 1;
+  }
+
+  const { mutate: save } = useMutation({
+    mutationKey: saveKey,
     mutationFn: (cockpit: CockpitDocument) => cockpitSave({ cockpit }),
     scope: { id: `cockpit-save-${cockpitId}` },
-    onMutate: (cockpit) => {
+    onMutate: (cockpit) => setDraft({ cockpit, error: null }),
+    onSuccess: (_response, cockpit) => {
       queryClient.setQueryData(["cockpit", cockpitId], cockpit);
+      if (isLatestSave()) setDraft(null);
+    },
+    onError: (error, cockpit) => {
+      if (isLatestSave()) setDraft({ cockpit, error: String(error) });
     },
   });
-  const lastSave = useRef<Promise<void>>(Promise.resolve());
-  const whenSaved = useCallback(() => lastSave.current, []);
 
   function commit(nextNodes: AgentFlowNode[], nextEdges: Edge[]) {
     setNodes(nextNodes);
     setEdges(nextEdges);
-    lastSave.current = save(
-      toCockpitDocument(initial, nextNodes, nextEdges),
-    ).then(
-      () => undefined,
-      () => undefined,
-    );
+    save(toCockpitDocument(saved, nextNodes, nextEdges));
   }
 
-  const [launch] = useState(() => resolveLaunchContext(search, initial.nodes));
+  const [launch] = useState(() => resolveLaunchContext(search, current.nodes));
+  const savedNodes = isSaving ? null : saved.nodes;
   const session = useMemo(
-    () => ({ cockpitId, activities, launch, whenSaved }),
-    [cockpitId, activities, launch, whenSaved],
+    () => ({ cockpitId, activities, launch, savedNodes }),
+    [cockpitId, activities, launch, savedNodes],
   );
 
   const selectedNode = nodes.find((node) => node.selected);
@@ -114,13 +143,9 @@ function CockpitGraph({ initial, search }: CockpitGraphProps) {
   }
 
   function onDragStop(moved: AgentFlowNode[]) {
-    const known = queryClient.getQueryData<CockpitDocument>([
-      "cockpit",
-      cockpitId,
-    ]);
     const hasMoved = moved.some(({ id, position }) => {
-      const saved = known?.nodes.find((node) => node.id === id)?.position;
-      return saved?.x !== position.x || saved.y !== position.y;
+      const known = current.nodes.find((node) => node.id === id)?.position;
+      return known?.x !== position.x || known.y !== position.y;
     });
     if (!hasMoved) return;
     const positions = new Map(moved.map((node) => [node.id, node.position]));
@@ -180,12 +205,12 @@ function CockpitGraph({ initial, search }: CockpitGraphProps) {
           >
             add node
           </button>
-          {saveError ? (
+          {draft?.error ? (
             <div
               role="alert"
               className="absolute bottom-3 left-16 z-10 rounded border border-rose-900 bg-rose-950 px-3 py-2 text-sm text-rose-200"
             >
-              Not saved: {String(saveError)}
+              Not saved: {draft.error}
             </div>
           ) : null}
         </div>
