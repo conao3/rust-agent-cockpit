@@ -76,19 +76,7 @@ pub(crate) struct ClaudeWorktreeHooksResponse {
 }
 
 pub(crate) fn validate_monitoring_token(value: &str, field: &str) -> Result<String, String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Err(format!("{field} must not be empty"));
-    }
-    if trimmed
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
-    {
-        return Ok(trimmed.to_string());
-    }
-    Err(format!(
-        "{field} must contain only [A-Za-z0-9._-] for hook-safe command generation"
-    ))
+    crate::cockpit::validate_identifier(value, field)
 }
 
 pub(crate) fn monitor_script_path(worktree_dir: &Path) -> PathBuf {
@@ -282,6 +270,20 @@ mod tests {
     use super::*;
     use crate::test_support::TempDirGuard;
     use std::process::Command;
+
+    #[test]
+    fn monitoring_tokens_reject_leading_dots() {
+        for token in [".", "..", " .hidden ", "..task", "../escape"] {
+            assert!(
+                validate_monitoring_token(token, "task_id").is_err(),
+                "{token}"
+            );
+        }
+        assert_eq!(
+            validate_monitoring_token(" task.1 ", "task_id").unwrap(),
+            "task.1"
+        );
+    }
 
     #[cfg(unix)]
     #[test]

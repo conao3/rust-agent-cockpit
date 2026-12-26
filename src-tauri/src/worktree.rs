@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
 };
@@ -173,6 +173,14 @@ pub(crate) fn resolve_basedir(cockpit_root: &Path, basedir: &str) -> Result<Path
     let base = basedir.trim();
     if base.is_empty() {
         return Err("basedir must not be empty".to_string());
+    }
+    let base = Path::new(base);
+    if base == Path::new(".")
+        || base
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return Err("basedir must be a relative subdirectory without '..'".to_string());
     }
     Ok(cockpit_root.join(base))
 }
@@ -607,6 +615,17 @@ mod tests {
     use crate::test_support::{init_temp_repo, run_cmd};
 
     #[test]
+    fn basedir_requires_a_relative_subdirectory() {
+        let root = Path::new("repo");
+        for base in [".", "..", "/tmp", "../escape", "nested/../escape"] {
+            assert!(resolve_basedir(root, base).is_err(), "{base}");
+        }
+        for base in [".wt", "nested/.wt"] {
+            assert_eq!(resolve_basedir(root, base).unwrap(), root.join(base));
+        }
+    }
+
+    #[test]
     fn worktree_slug_replaces_separators() {
         assert_eq!(worktree_slug("feature/demo"), "feature-demo");
         assert_eq!(worktree_slug("feature\\demo"), "feature-demo");
@@ -660,35 +679,17 @@ mod tests {
         let basedir = repo_root.join(".wt");
         fs::create_dir_all(&basedir).unwrap();
 
-        let (first_dir, created) = ensure_worktree_created(
-            &repo_root,
-            "feature/foo",
-            basedir.to_str().unwrap(),
-            false,
-            None,
-        )
-        .unwrap();
+        let (first_dir, created) =
+            ensure_worktree_created(&repo_root, "feature/foo", ".wt", false, None).unwrap();
         assert!(created);
 
-        let reuse_same = ensure_worktree_created(
-            &repo_root,
-            "feature/foo",
-            basedir.to_str().unwrap(),
-            false,
-            None,
-        )
-        .unwrap();
+        let reuse_same =
+            ensure_worktree_created(&repo_root, "feature/foo", ".wt", false, None).unwrap();
         assert!(!reuse_same.1);
         assert_eq!(reuse_same.0, first_dir);
 
-        let collision_err = ensure_worktree_created(
-            &repo_root,
-            "feature-foo",
-            basedir.to_str().unwrap(),
-            false,
-            None,
-        )
-        .unwrap_err();
+        let collision_err =
+            ensure_worktree_created(&repo_root, "feature-foo", ".wt", false, None).unwrap_err();
         assert!(
             collision_err.contains("worktree directory collision"),
             "{collision_err}"
@@ -735,15 +736,8 @@ mod tests {
         fs::create_dir_all(repo_root.join(".direnv")).unwrap();
         fs::write(repo_root.join(".direnv/cache"), "heavy").unwrap();
 
-        let basedir = repo_root.join(".wt");
-        let (worktree_dir, created) = ensure_worktree_created(
-            &repo_root,
-            "feature/copy-safe",
-            basedir.to_str().unwrap(),
-            true,
-            None,
-        )
-        .unwrap();
+        let (worktree_dir, created) =
+            ensure_worktree_created(&repo_root, "feature/copy-safe", ".wt", true, None).unwrap();
         assert!(created);
         assert_eq!(
             fs::read_to_string(worktree_dir.join(".env")).unwrap(),
@@ -772,14 +766,8 @@ mod tests {
         let symlink_basedir = repo_root.join(".wt-link");
         std::os::unix::fs::symlink(&real_basedir, &symlink_basedir).unwrap();
 
-        let (wt_dir, _) = ensure_worktree_created(
-            &repo_root,
-            "feature/sym-a",
-            symlink_basedir.to_str().unwrap(),
-            false,
-            None,
-        )
-        .unwrap();
+        let (wt_dir, _) =
+            ensure_worktree_created(&repo_root, "feature/sym-a", ".wt-link", false, None).unwrap();
 
         let mut opened = HashSet::new();
         opened.insert(wt_dir.to_string_lossy().to_string());
@@ -802,14 +790,8 @@ mod tests {
 
         let branch = "feature/con-69-test";
         let hook = "printf created > .hook-created";
-        let (worktree_dir, created) = ensure_worktree_created(
-            &repo_root,
-            branch,
-            basedir.to_str().unwrap(),
-            true,
-            Some(hook),
-        )
-        .unwrap();
+        let (worktree_dir, created) =
+            ensure_worktree_created(&repo_root, branch, ".wt", true, Some(hook)).unwrap();
         assert!(created);
         assert!(worktree_dir.exists());
         assert_eq!(
@@ -864,7 +846,7 @@ mod tests {
         let (a_dir, _) = ensure_worktree_created(
             &repo_root,
             "feature/con-71-a",
-            basedir.to_str().unwrap(),
+            "linked worktrees",
             false,
             None,
         )
@@ -872,7 +854,7 @@ mod tests {
         let (_b_dir, _) = ensure_worktree_created(
             &repo_root,
             "feature/con-71-b",
-            basedir.to_str().unwrap(),
+            "linked worktrees",
             false,
             None,
         )
